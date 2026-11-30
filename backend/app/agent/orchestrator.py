@@ -231,17 +231,64 @@ def _load_resident_vehicles() -> list[dict]:
         return []
 
 
-def _match_resident_vehicle(plate: str, vlm_sub: str = "", summary: str = "") -> dict | None:
+def _ocr_plate_skeleton(s: str) -> str:
+    trans = str.maketrans({
+        "I": "1",
+        "L": "1",
+        "T": "1",
+        "7": "1",
+        "O": "0",
+        "Q": "0",
+        "D": "0",
+        "B": "8",
+        "S": "5",
+        "Z": "2",
+        "A": "4",
+    })
+    return s.translate(trans)
+
+
+def _match_resident_vehicle(
+    plate: str,
+    vlm_sub: str = "",
+    summary: str = "",
+    allow_visual_fallback: bool = False,
+) -> dict | None:
     clean_p = re.sub(r"[^A-Z0-9]", "", (plate or "").upper())
+    # Strip central Oregon tree icon artifact when 7 chars are read for a 6-char plate (e.g. 1231ABC -> 123ABC)
+    candidates = [clean_p]
+    if len(clean_p) == 7:
+        candidates.append(clean_p[:3] + clean_p[4:])
+
+    blob_low = f"{vlm_sub or ''} {summary or ''}".lower()
     for rv in _load_resident_vehicles():
         canon = re.sub(r"[^A-Z0-9]", "", str(rv.get("plate") or "").upper())
         aliases = {
             re.sub(r"[^A-Z0-9]", "", str(a).upper())
             for a in (rv.get("aliases") or [])
         }
-        aliases.add(canon)
-        if clean_p and clean_p in aliases:
-            return rv
+        if canon:
+            aliases.add(canon)
+        for cand in candidates:
+            if not cand:
+                continue
+            if cand in aliases:
+                return rv
+            if canon and len(cand) == len(canon) and len(canon) >= 5:
+                if _ocr_plate_skeleton(cand) == _ocr_plate_skeleton(canon):
+                    return rv
+                hamming = sum(1 for a, b in zip(cand, canon) if a != b)
+                if hamming <= 1:
+                    return rv
+
+        # Strict visual fallback ONLY when HOME, plate was completely washed out by rain/glare,
+        # and VLM explicitly identifies the specific make/model (never generic 'white suv' alone).
+        if allow_visual_fallback and not clean_p:
+            cues_low = str(rv.get("visual_cues") or "").lower()
+            veh_low = str(rv.get("vehicle_label") or "").lower()
+            if "subaru" in veh_low and "white" in cues_low:
+                if "subaru" in blob_low or "forester" in blob_low:
+                    return rv
     return None
 
 
@@ -319,7 +366,7 @@ async def _evaluate_best_confidence_push(
     try:
         await asyncio.sleep(4.5)
         wait_ticks = 0
-        while GPU_SEMAPHORE.locked() and wait_ticks < 24:
+        while GPU_SEMAPHORE.locked() and wait_ticks < 90:
             await asyncio.sleep(0.5)
             wait_ticks += 1
 
@@ -362,6 +409,21 @@ async def _evaluate_best_confidence_push(
         # into Kill-Feed with zero camera push alarms while HOME (auto-arms if AWAY MODE or YoLink Perimeter triggers!)
         if (global_cam_log_only or cam_log_only) and (not away_active) and (not perim_triggered):
             return
+
+        is_indoor_cam = ev.camera_id in ("tapo_1", "tapo_2")
+
+        # HOME / DISARMED INDOOR SILENCE RULE:
+        # Indoor cameras (tapo_1 = LOFT, tapo_2 = LIVING_ROOM) record silently while HOME (disarmed) and NEVER
+        # fire wake-up push alarms on late-night/early-morning household movement (even when IR night vision
+        # prevents RGB Face ID matching), unless AWAY MODE is active, YoLink Perimeter is TRIGGERED, a WATCHLIST
+        # face matches, or 🔔 FAM·ALERT (cam_alert_all) was explicitly enabled on that indoor camera tile.
+        if is_indoor_cam and (not away_active) and (not perim_triggered) and (not cam_alert_all):
+            has_watchlist_hit = (
+                face_role in ("watchlist", "watchlist_auto")
+                or any("WATCHLIST" in (b.sub_type or "").upper() for b in burst_events)
+            )
+            if not has_watchlist_hit:
+                return
 
         # 1. Silent Service exemption across encounter window; ISAAC exemption scoped to same person/track
         if any((b.sub_type or "").startswith("🔇 SERVICE:") for b in burst_events):
@@ -429,11 +491,41 @@ async def _evaluate_best_confidence_push(
                         perim_svc.note_household_driveway_activity("Recent household arrival", duration_sec=600.0)
                         return
 
+        # 2d. Household Vehicle Departure Shield (HOME Mode only):
+        # Never fire a driveway vehicle breach alarm when a resident backs out to leave for work
+        # (either during active YoLink Front/Garage Door egress grace, or when the vehicle trajectory
+        # moves upward out of the driveway parking stall toward the street with no foreign plate).
+        if (
+            (not away_active)
+            and (not cam_alert_all)
+            and perim_state == "disarmed"
+            and ev.camera_id == "annke_1"
+            and ev.category == "vehicle"
+        ):
+            u_veh_sub = (ev.sub_type or "").upper()
+            has_foreign_plate = "[PLATE:" in u_veh_sub and not u_veh_sub.startswith("🏠")
+            if not has_foreign_plate:
+                hh_grace_veh, _, _ = perim_svc.get_household_driveway_grace()
+                veh_siblings = sorted(
+                    [b for b in burst_events if b.category == "vehicle" and b.timestamp is not None],
+                    key=lambda x: x.timestamp,
+                )
+                is_backing_out = False
+                ev_hm_veh = ev.timestamp.astimezone(_LOCAL_TZ).strftime("%H:%M") if ev.timestamp else "12:00"
+                in_dead_of_night = "00:30" <= ev_hm_veh <= "04:45"
+                if len(veh_siblings) >= 2 and not in_dead_of_night:
+                    bots = [float(s.bbox_y or 0.0) + float(s.bbox_h or 0.0) for s in veh_siblings]
+                    first_x = float(veh_siblings[0].bbox_x or 0.0)
+                    monotonic_up = all(bots[i] >= bots[i + 1] - 0.02 for i in range(len(bots) - 1))
+                    if bots[0] >= 0.54 and first_x < 0.52 and (bots[0] - bots[-1]) >= 0.08 and monotonic_up:
+                        is_backing_out = True
+                if hh_grace_veh or is_backing_out:
+                    return
+
         def _cat_group(c: str | None) -> str:
             return "person_or_delivery" if c in ("person", "delivery") else (c or "other")
 
         my_group = _cat_group(ev.category)
-        is_indoor_cam = ev.camera_id in ("tapo_1", "tapo_2")
 
         def _qualifies_and_score(cand: DetectionEvent) -> tuple[bool, tuple]:
             c_sub = cand.sub_type or ""
@@ -672,8 +764,19 @@ async def deep_inspect_detection(event_id: int) -> dict:
             cam_zones = cam_zones_res.scalars().all()
             in_tripwire = had_breach or (ev.category == "person" and _event_touches_tripwire(ev, cam_zones))
 
+            is_indoor_di = ev.camera_id in ("tapo_1", "tapo_2")
+            perim_svc_pre = __import__("app.services.perimeter_security", fromlist=["perimeter_service"]).perimeter_service
+            push_cfg_pre = await get_push_config()
+            away_pre = bool(getattr(push_cfg_pre, "away_mode", False)) and (
+                time.time() >= float(getattr(push_cfg_pre, "away_armed_at", 0.0) or 0.0)
+            )
+            indoor_quiet_posture = is_indoor_di and (not away_pre) and (perim_svc_pre.alarm_state != "triggered")
+
             if ev.category == "person" and os.path.exists(crop_path):
-                face_info = await face_engine.process_snapshot_biometrics(crop_path)
+                face_info = await face_engine.process_snapshot_biometrics(
+                    crop_path,
+                    allow_auto_visitor=not indoor_quiet_posture,
+                )
                 if face_info:
                     fname = face_info["name"]
                     face_role = face_info["role"]
@@ -773,8 +876,17 @@ async def deep_inspect_detection(event_id: int) -> dict:
                             + ". When a household SUV is parked in the driveway, adults/children walking around it, opening/closing its doors, carrying children, carrying laundry baskets/drinks, or loading/unloading items are HOUSEHOLD ACTIVITY ('category': 'person', 'carrier': 'NONE'). "
                         )
 
+                    ev_dt_pt = ev.timestamp.astimezone(_LOCAL_TZ) if ev.timestamp else _dt.now(_LOCAL_TZ)
+                    ev_hm_pt = ev_dt_pt.strftime("%H:%M")
+                    ev_time_label = ev_dt_pt.strftime("%A %H:%M PT")
+                    predawn_flex_hint = (
+                        ", OR during this early-morning overnight delivery window (03:30–08:30 PT) a Flex courier walking directly from the street/curb toward the front porch carrying a brown kraft mailer, white poly mailer, or shipping parcel + handheld phone/scanner (NEVER when interacting with parked driveway cars)"
+                        if ("03:30" <= ev_hm_pt <= "08:30")
+                        else ""
+                    )
+
                     prompt = (
-                        f"Analyze this security camera image from '{ev.camera_id}' (initial detector guess: category={ev.category}, sub_type={ev.sub_type}). "
+                        f"Analyze this security camera image from '{ev.camera_id}' captured at {ev_time_label} (initial detector guess: category={ev.category}, sub_type={ev.sub_type}). "
                         "For person/delivery detections, Image 1 is the close-up subject crop and Image 2 (if provided) is the full wide scene context. "
                         f"{resident_truck_rule}"
                         f"{resident_veh_hint}"
@@ -785,7 +897,7 @@ async def deep_inspect_detection(event_id: int) -> dict:
                         "If a person is walking an animal on a sidewalk/leash, classify sub_type as 'dog' and mention the owner/leash in summary. "
                         "If a small four-legged animal is alone on the driveway/pavement with NO person or leash visible, classify sub_type as 'cat'. "
                         "Populate 'plate' ONLY when 'category' is 'vehicle' (an actively moving/arriving/departing vehicle with a legible plate; omit the central Oregon tree icon between digits and letters). For all person, delivery, or animal detections, ALWAYS set 'plate' to 'NONE' (NEVER read license plates off parked background cars). "
-                        f"Set 'carrier' to one of {active_rule_names} when clear delivery/service evidence is visible across Image 1 (subject crop) and Image 2 (wide driveway/street context): LANDSCAPERS (mowers/blowers/trimmers/crew vests), AMAZON (Amazon smile arrow logo OR two-tone sky-blue/cyan and dark-navy reflective delivery vest with horizontal silver/grey stripes — NOTE: at night under camera floodlight/IR, the vest's retroreflective bands glow/bloom intensely bright white over light-blue vest fabric — especially when carrying brown/white parcels or mailers, or stepping out of a dark-grey/blue/white commercial cargo/Sprinter delivery van with open sliding door stopped at the curb in Image 2), UPS/FEDEX/USPS (branded carrier vest/uniform, delivery van/truck at curb, or shipping parcel + scanner), or FOOD_DELIVERY (ONLY when a courier approaches from the street holding an insulated rectangular red/black thermal pizza/food bag or flat horizontal cardboard pizza boxes — NEVER set FOOD_DELIVERY for empty-handed walkers, children, restaurant logo T-shirts, drinks/cans, laundry baskets, or people interacting with parked driveway cars); otherwise set 'carrier' to 'NONE'. "
+                        f"Set 'carrier' to one of {active_rule_names} when clear delivery/service evidence is visible across Image 1 (subject crop) and Image 2 (wide driveway/street context): LANDSCAPERS (mowers/blowers/trimmers/crew vests), AMAZON (Amazon smile arrow logo OR two-tone sky-blue/cyan and dark-navy reflective delivery vest with horizontal silver/grey stripes — NOTE: at night under camera floodlight/IR, the vest's retroreflective bands glow/bloom intensely bright white over light-blue vest fabric — especially when carrying brown/white parcels or mailers, OR stepping out of a commercial cargo/Sprinter delivery van stopped at the curb in Image 2{predawn_flex_hint}), UPS/FEDEX/USPS (branded carrier vest/uniform, delivery van/truck at curb, or shipping parcel + scanner), or FOOD_DELIVERY (ONLY when a courier approaches from the street holding an insulated rectangular red/black thermal pizza/food bag or flat horizontal cardboard pizza boxes — NEVER set FOOD_DELIVERY for empty-handed walkers, children, restaurant logo T-shirts, drinks/cans, laundry baskets, or people interacting with parked driveway cars); otherwise set 'carrier' to 'NONE'. "
                         "CRITICAL GUARDRAIL: Residents rolling wheeled curbside trash, recycling, or yard-waste bins (blue, black, green, or gray plastic carts with lids/wheels) or carrying open plastic laundry baskets are household activity ('category': 'person', 'carrier': 'NONE'). "
                         "Set 'household_car_unloading' to true ONLY when a person is actively loading or unloading groceries, bags, car seats, or children through a visibly OPEN side door or OPEN rear trunk/hatch of a parked driveway vehicle (NEVER set true for couriers carrying branded packages/thermal bags from the street, and NEVER set true for someone merely walking past or pulling closed door handles). "
                         "Set 'school_commuter' to true ONLY if the subject is a student/youth wearing a school backpack who is casually walking along the public sidewalk or exiting away toward the street with NO package delivery and NO tampering with vehicles/house. "
@@ -798,7 +910,7 @@ async def deep_inspect_detection(event_id: int) -> dict:
                         '"summary": "Concise 12-20 word tactical description of the moving subject only"}'
                     )
 
-                    async with httpx.AsyncClient(timeout=35.0) as client:
+                    async with httpx.AsyncClient(timeout=75.0) as client:
                         resp = await client.post(
                             f"{WORKSTATION_GPU_URL}/api/generate",
                             json={
@@ -807,6 +919,7 @@ async def deep_inspect_detection(event_id: int) -> dict:
                                 "images": images_b64,
                                 "format": "json",
                                 "stream": False,
+                                "keep_alive": "30m",
                                 "options": {"temperature": 0.1, "num_ctx": 8192},
                             },
                         )
@@ -820,6 +933,7 @@ async def deep_inspect_detection(event_id: int) -> dict:
                                     "images": images_b64[:1],
                                     "format": "json",
                                     "stream": False,
+                                    "keep_alive": "30m",
                                     "options": {"temperature": 0.1, "num_ctx": 8192},
                                 },
                             )
@@ -943,7 +1057,11 @@ async def deep_inspect_detection(event_id: int) -> dict:
                                                             pass
                                         await session.commit()
                                         return {"id": ev.id, "purged": True, "ai_notes": "Purged routine school-commute backpack walker"}
-                            if carrier == "NONE" and face_role != "whitelist":
+                            if household_car_unloading and (
+                                recent_household_car_arrival or perim_svc_pre.get_household_driveway_grace()[0]
+                            ):
+                                carrier = "NONE"
+                            if carrier == "NONE" and face_role != "whitelist" and not household_car_unloading:
                                 carrier = _infer_carrier_from_summary(summary, active_rule_names, in_tripwire=in_tripwire)
                             if carrier == "FOOD_DELIVERY" and not _is_valid_food_delivery(
                                 summary, in_tripwire, recent_household_car_arrival
@@ -1005,7 +1123,12 @@ async def deep_inspect_detection(event_id: int) -> dict:
                                     ev.sub_type = vlm_sub[:32]
                                     ev.full_label = f"{ev.motion_slot}_{vlm_sub.replace(' ', '_')[:24]}"
                             elif ev.category == "vehicle":
-                                matched_rv = _match_resident_vehicle(plate, vlm_sub, summary)
+                                matched_rv = _match_resident_vehicle(
+                                    plate,
+                                    vlm_sub,
+                                    summary,
+                                    allow_visual_fallback=(not away_pre and perim_svc_pre.alarm_state == "disarmed"),
+                                )
                                 if matched_rv:
                                     plate = str(matched_rv.get("plate") or plate).upper()
                                     owner_up = str(matched_rv.get("owner") or "RESIDENT").upper()
@@ -1127,6 +1250,62 @@ async def deep_inspect_detection(event_id: int) -> dict:
                             ai_notes_out = f"🏠 [Auto-shielded: {shield_label}] {clean_prev}"
                         else:
                             ai_notes_out = f"🏠 [Auto-shielded: {shield_label}] Household driveway activity"
+
+            # Sensor-Fused Household Vehicle Departure Relabeling (HOME Mode only, e.g. when GPU workstation is asleep
+            # or rain/headlights wash out the plate as a resident backs out after opening the Garage/Front Door):
+            if (
+                ev.camera_id == "annke_1"
+                and ev.category == "vehicle"
+                and not (ev.sub_type or "").startswith("🏠")
+                and "[PLATE:" not in (ev.sub_type or "").upper()
+                and perim_svc_di.alarm_state == "disarmed"
+            ):
+                push_cfg_veh = await get_push_config()
+                away_veh = bool(getattr(push_cfg_veh, "away_mode", False)) and (
+                    time.time() >= float(getattr(push_cfg_veh, "away_armed_at", 0.0) or 0.0)
+                )
+                if not away_veh:
+                    hh_veh_active, _, hh_veh_reason = perim_svc_di.get_household_driveway_grace()
+                    is_departing_stall = False
+                    ev_hm_di = ev.timestamp.astimezone(_LOCAL_TZ).strftime("%H:%M") if ev.timestamp else "12:00"
+                    if ev.timestamp and not ("00:30" <= ev_hm_di <= "04:45"):
+                        v_sib_res = await session.execute(
+                            select(DetectionEvent)
+                            .where(
+                                DetectionEvent.camera_id == "annke_1",
+                                DetectionEvent.category == "vehicle",
+                                DetectionEvent.timestamp >= ev.timestamp - _td(seconds=25),
+                                DetectionEvent.timestamp <= ev.timestamp + _td(seconds=5),
+                            )
+                            .order_by(DetectionEvent.timestamp.asc())
+                        )
+                        v_sibs = list(v_sib_res.scalars().all())
+                        if len(v_sibs) >= 2:
+                            bots = [float(s.bbox_y or 0.0) + float(s.bbox_h or 0.0) for s in v_sibs]
+                            first_x = float(v_sibs[0].bbox_x or 0.0)
+                            monotonic_up = all(bots[i] >= bots[i + 1] - 0.02 for i in range(len(bots) - 1))
+                            if bots[0] >= 0.54 and first_x < 0.52 and (bots[0] - bots[-1]) >= 0.08 and monotonic_up:
+                                is_departing_stall = True
+                    if hh_veh_active or is_departing_stall:
+                        dep_reason = hh_veh_reason if hh_veh_active else "Driveway stall departure"
+                        ev.sub_type = "🏠 HOUSEHOLD VEHICLE DEPARTURE"
+                        ev.full_label = f"{ev.motion_slot}_HOUSEHOLD_VEHICLE"
+                        if ai_notes_out:
+                            ai_notes_out = f"🏠 [Auto-shielded: {dep_reason}] " + ai_notes_out.replace("🚨 [BREACH] ", "").strip()
+                        else:
+                            ai_notes_out = f"🏠 [Auto-shielded: {dep_reason}] Household vehicle departure"
+
+            # Strip crimson _BREACH tags from routine indoor household movement while HOME or ARMED NIGHT
+            if (
+                indoor_quiet_posture
+                and ev.category == "person"
+                and face_role not in ("watchlist", "watchlist_auto")
+                and "WATCHLIST" not in (ev.sub_type or "").upper()
+            ):
+                if "_BREACH" in (ev.full_label or ""):
+                    ev.full_label = ev.full_label.replace("_BREACH", "")
+                if ai_notes_out:
+                    ai_notes_out = ai_notes_out.replace("🚨 [BREACH] ", "").strip()
 
             # Edge Fallback Note when Windows RTX 3060 Ti (192.168.1.223) is asleep/offline
             if not ai_notes_out:

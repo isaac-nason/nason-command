@@ -334,7 +334,7 @@ class BiometricFaceEngine:
             return None, None, 0.0, 0
         return self.match_embedding(vec, det_score)
 
-    async def process_snapshot_biometrics(self, crop_path: str) -> dict | None:
+    async def process_snapshot_biometrics(self, crop_path: str, allow_auto_visitor: bool = True) -> dict | None:
         if not self.enabled or not os.path.exists(crop_path):
             return None
 
@@ -367,11 +367,19 @@ class BiometricFaceEngine:
 
             return {"name": fname, "role": frole, "score": fscore, "sightings": sightings, "auto_enrolled": False}
 
-        # Require a genuinely sharp, high-confidence frontal face before auto-creating a VISITOR_XX profile
+        if not allow_auto_visitor:
+            return None
+
+        # Require a genuinely sharp, high-confidence color frontal face before auto-creating a VISITOR_XX profile
         if det_score < MIN_AUTO_VISITOR_SCORE or face_crop is None:
             return None
         fh_c, fw_c = face_crop.shape[:2]
         if fw_c < 72 or fh_c < 72:
+            return None
+        # Never mint VISITOR_XX profiles from monochrome infrared (IR) night-vision frames,
+        # where glowing retro-reflective pupils prevent reliable cross-matching against RGB portraits.
+        hsv_vis = cv2.cvtColor(face_crop, cv2.COLOR_BGR2HSV)
+        if float(np.mean(hsv_vis[:, :, 1])) < 14.0:
             return None
         gray_vis = cv2.cvtColor(cv2.resize(face_crop, (96, 96)), cv2.COLOR_BGR2GRAY)
         if float(cv2.Laplacian(gray_vis, cv2.CV_64F).var()) < 34.0:

@@ -991,6 +991,8 @@ export function VideoTile({
                     ? 'LOG·ONLY ON — Recording & Face ID logging silently with zero push alarms while HOME. Click to switch to FAM·ALERT.'
                     : alertWhitelist
                     ? 'FAM·ALERT ON — Alerting on Family & All detections (ISAAC exempt). Click to switch to FAM·SILENT.'
+                    : streamName === 'tapo_1' || streamName === 'tapo_2'
+                    ? 'FAM·SILENT (Indoor) — Logs silently while HOME & ARMED NIGHT; pushes alarms only in AWAY MODE, active PERIMETER BREACH, or WATCHLIST match. Click to switch to LOG·ONLY.'
                     : 'FAM·SILENT — Alerting on Strangers/Deliveries, silent on Family. Click to switch to LOG·ONLY (silent logging, zero alarms).'
                 }
                 className={`px-1.5 py-1 rounded text-[10px] font-mono font-bold border flex items-center gap-1 cursor-pointer transition-colors ${

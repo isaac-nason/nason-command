@@ -306,7 +306,8 @@ class TrueDisplacementTracker:
                 cx, cy = det["x"] + det["w"] / 2.0, det["y"] + det["h"] / 2.0
                 best_slot, best_d = None, max_dist
                 for slot, track in self.tracks.items():
-                    if slot in used_slots or track["category"] != det["category"] or (now - track["last_seen"] > 1.8):
+                    max_gap = 3.2 if track["category"] == "person" else 1.8
+                    if slot in used_slots or track["category"] != det["category"] or (now - track["last_seen"] > max_gap):
                         continue
                     dist = math.hypot(cx - track["cx"], cy - track["cy"])
                     if dist < best_d:
@@ -351,15 +352,17 @@ class TrueDisplacementTracker:
                 tr["pending_tripwire"] = True
 
             hist = tr["history"]
-            if len(hist) < 2:
+            min_hist_len = 3 if det["confidence"] < 0.42 else 2
+            if len(hist) < min_hist_len:
                 continue
 
-            if bbox_intersection_ratio(det, motion_boxes) < (0.25 if det["category"] == "vehicle" else 0.025):
+            if bbox_intersection_ratio(det, motion_boxes) < (0.25 if det["category"] == "vehicle" else 0.012):
                 continue
 
             oldest_cx, oldest_cy, _, _ = hist[0]
             net_disp = math.hypot(tr["cx"] - oldest_cx, tr["cy"] - oldest_cy)
-            if net_disp < (0.038 if det["category"] == "vehicle" else 0.022) or det.get("step_disp", 0.0) < (0.008 if det["category"] == "vehicle" else 0.004):
+            min_net_disp = 0.038 if det["category"] == "vehicle" else (0.035 if det["confidence"] < 0.42 else 0.018)
+            if net_disp < min_net_disp or det.get("step_disp", 0.0) < (0.008 if det["category"] == "vehicle" else 0.004):
                 continue
 
             fname = None
@@ -569,19 +572,25 @@ class EdgeCVEngine:
         for g in self.grabbers:
             g.stop()
 
-    def _run_yolo(self, frame: np.ndarray) -> list[dict]:
+    def _run_yolo(self, frame: np.ndarray, low_light: bool = False) -> list[dict]:
         blob = cv2.resize(frame, (640, 640))
+        if low_light:
+            lab = cv2.cvtColor(blob, cv2.COLOR_BGR2LAB)
+            l_ch, a_ch, b_ch = cv2.split(lab)
+            l_ch = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l_ch)
+            blob = cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
         blob = cv2.cvtColor(blob, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         blob = np.transpose(blob, (2, 0, 1))[np.newaxis, ...]
         with self.infer_lock:
             preds = self.ort_session.run(None, {self.input_name: blob})[0][0].T
 
+        score_gate = 0.30 if low_light else 0.42
         target_ids = list(YOLO_CLASS_MAP.keys())
         class_scores = preds[:, 4:]
         best_class_idxs = np.argmax(class_scores, axis=1)
         best_scores = class_scores[np.arange(len(preds)), best_class_idxs]
 
-        mask = (best_scores > 0.42) & np.isin(best_class_idxs, target_ids)
+        mask = (best_scores > score_gate) & np.isin(best_class_idxs, target_ids)
         filtered_preds, filtered_scores, filtered_classes = preds[mask], best_scores[mask], best_class_idxs[mask]
         if len(filtered_preds) == 0:
             return []
@@ -590,7 +599,7 @@ class EdgeCVEngine:
             [float((p[0] - p[2] / 2.0) / 640.0), float((p[1] - p[3] / 2.0) / 640.0), float(p[2] / 640.0), float(p[3] / 640.0)]
             for p in filtered_preds
         ]
-        indices = cv2.dnn.NMSBoxes(boxes_xywh, filtered_scores.tolist(), 0.42, 0.45)
+        indices = cv2.dnn.NMSBoxes(boxes_xywh, filtered_scores.tolist(), score_gate, 0.45)
         results = []
         if len(indices) > 0:
             for i in np.array(indices).flatten():
@@ -599,7 +608,8 @@ class EdgeCVEngine:
                 w, h = min(1.0 - x, w), min(1.0 - y, h)
                 category, sub_type = YOLO_CLASS_MAP[int(filtered_classes[int(i)])]
                 conf = float(filtered_scores[int(i)])
-                if conf < MIN_CONF_BY_CATEGORY.get(category, 0.45):
+                min_cat_conf = 0.31 if (low_light and category == "person") else MIN_CONF_BY_CATEGORY.get(category, 0.45)
+                if conf < min_cat_conf:
                     continue
                 area = w * h
                 if (category == "person" and (h < 0.055 or area < 0.0020)) or (category == "vehicle" and (w < 0.045 or area < 0.0025)) or (category == "animal" and area < 0.0025):
@@ -639,7 +649,8 @@ class EdgeCVEngine:
         grabber = LatestFrameGrabber(f"{RTSP_BASE}/{stream_name}", stream_name=stream_name)
         self.grabbers.append(grabber)
         self.grabber_map[stream_name] = grabber
-        bg_sub = cv2.createBackgroundSubtractorMOG2(history=400, varThreshold=20, detectShadows=False)
+        bg_sub = cv2.createBackgroundSubtractorMOG2(history=400, varThreshold=14, detectShadows=False)
+        clahe_mog = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
         tracker = TrueDisplacementTracker()
         parked_registry = ParkedVehicleRegistry()
         last_processed_time = 0.0
@@ -651,12 +662,18 @@ class EdgeCVEngine:
                 continue
             last_processed_time = f_time
 
-            small_blur = cv2.GaussianBlur(cv2.resize(frame, (640, 360)), (5, 5), 0)
-            fg_mask = cv2.dilate(cv2.morphologyEx(bg_sub.apply(small_blur, learningRate=0.004), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)), None, iterations=2)
+            small_bgr = cv2.resize(frame, (640, 360))
+            small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+            # Measure lower/right walkway luma so dark shadowed walkways beside a bright white parked SUV trigger low-light YOLO boost
+            walkway_roi = small_gray[110:, 340:] if stream_name == "annke_1" else small_gray[90:, :]
+            is_low_light = float(np.median(walkway_roi)) < 75.0
+            mog_input = cv2.GaussianBlur(clahe_mog.apply(small_gray), (5, 5), 0)
+            fg_mask = cv2.dilate(cv2.morphologyEx(bg_sub.apply(mog_input, learningRate=0.004), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)), None, iterations=2)
             contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            min_contour_area = 48 if is_low_light else 85
             motion_boxes = [
                 (mx / 640.0, my / 360.0, mw / 640.0, mh / 360.0)
-                for c in contours if cv2.contourArea(c) >= 85
+                for c in contours if cv2.contourArea(c) >= min_contour_area
                 for mx, my, mw, mh in [cv2.boundingRect(c)]
             ]
             cam_zones = self.get_zones(stream_name)
@@ -666,7 +683,7 @@ class EdgeCVEngine:
                 continue
 
             candidate_detections = [
-                det for det in self._run_yolo(frame)
+                det for det in self._run_yolo(frame, low_light=is_low_light)
                 if not any(z["zone_type"] == "exclusion" and point_in_polygon(det["x"] + det["w"] / 2.0, det["y"] + det["h"] / 2.0, z["points"]) for z in cam_zones)
             ]
             candidate_detections = parked_registry.filter_and_lock_vehicles(candidate_detections)
@@ -687,14 +704,15 @@ class EdgeCVEngine:
             now_heat = time.time()
             if now_heat - self.last_heat_sample.get(stream_name, 0.0) >= 0.55:
                 sampled_any = False
-                for det in candidate_detections:
-                    if not det.get("is_parked_vehicle") and (det["category"] in ("person", "animal") or any(a["slot"] for a in active_out if a["category"] == "vehicle")):
-                        self.heatmap_traces[stream_name].append({
-                            "x": round(det["x"] + det["w"] * 0.5, 4),
-                            "y": round(det["y"] + (det["h"] * 0.88 if det["category"] in ("person", "animal") else det["h"] * 0.5), 4),
-                            "category": det["category"], "breach": False, "ts": now_heat,
-                        })
-                        sampled_any = True
+                for det in active_out:
+                    self.heatmap_traces[stream_name].append({
+                        "x": round(det["x"] + det["w"] * 0.5, 4),
+                        "y": round(det["y"] + (det["h"] * 0.88 if det["category"] in ("person", "animal") else det["h"] * 0.5), 4),
+                        "category": det["category"],
+                        "breach": bool(det.get("breach", False)),
+                        "ts": now_heat,
+                    })
+                    sampled_any = True
                 if sampled_any:
                     self.last_heat_sample[stream_name] = now_heat
 
