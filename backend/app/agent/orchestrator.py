@@ -177,6 +177,57 @@ def _infer_carrier_from_summary(summary: str, active_rule_names: list[str], in_t
     return "NONE"
 
 
+def _detect_edge_amazon_vest(crop_path: str) -> bool:
+    """
+    Deterministic CPU HSV fallback when the Windows RTX 3060 Ti VLM node is asleep/offline:
+    detects Amazon's signature two-tone sky-blue/cyan vest paired with retroreflective white/silver
+    safety bands and dark navy/jacket contrast in the upper torso crop.
+    """
+    if not crop_path or not os.path.exists(crop_path):
+        return False
+    try:
+        img = cv2.imread(crop_path)
+        if img is None or img.size == 0:
+            return False
+        h, w = img.shape[:2]
+        if h < 48 or w < 24:
+            return False
+        hsv_full = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        if float(hsv_full[:, :, 1].mean()) < 14.0:
+            return False  # Monochrome IR frame has no hue signal
+
+        torso = hsv_full[int(h * 0.14) : int(h * 0.58), int(w * 0.18) : int(w * 0.82)]
+        if torso.size == 0:
+            return False
+        th, tw = torso.shape[:2]
+        total_px = float(max(1, th * tw))
+
+        h_ch, s_ch, v_ch = torso[:, :, 0], torso[:, :, 1], torso[:, :, 2]
+        # Sky-blue / cyan Amazon vest panels (OpenCV H in [86..113])
+        cyan_mask = (h_ch >= 86) & (h_ch <= 113) & (s_ch >= 42) & (v_ch >= 85)
+        cyan_ratio = float(cyan_mask.sum()) / total_px
+        if cyan_ratio < 0.048:
+            return False
+
+        # Night floodlight retroreflective white bloom OR crisp daylight silver stripes with saturated cyan vest
+        night_bloom = (s_ch <= 44) & (v_ch >= 220)
+        day_stripes = (s_ch <= 38) & (v_ch >= 158)
+        vivid_cyan_ratio = float(((h_ch >= 90) & (h_ch <= 110) & (s_ch >= 95) & (v_ch >= 105)).sum()) / total_px
+        refl_ratio = (
+            float(night_bloom.sum()) / total_px
+            if float(night_bloom.sum()) / total_px >= 0.042
+            else (float(day_stripes.sum()) / total_px if vivid_cyan_ratio >= 0.075 else 0.0)
+        )
+        if refl_ratio < 0.042:
+            return False
+
+        # Require dark navy trim / dark clothing contrast so sky/glare/blue bins never false-match
+        dark_ratio = float((v_ch <= 78).sum()) / total_px
+        return dark_ratio >= 0.075
+    except Exception:
+        return False
+
+
 def _encode_vlm_image_b64(img_path: str, max_dim: int = 896, quality: int = 84) -> str | None:
     if not img_path or not os.path.exists(img_path):
         return None
@@ -737,7 +788,7 @@ async def _evaluate_best_confidence_push(
         print(f"[PUSH DISPATCH ERROR] {e}")
 
 
-async def deep_inspect_detection(event_id: int) -> dict:
+async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> dict:
     async with GPU_SEMAPHORE:
         async with AsyncSessionLocal() as session:
             result = await session.execute(select(DetectionEvent).where(DetectionEvent.id == event_id))
@@ -879,9 +930,13 @@ async def deep_inspect_detection(event_id: int) -> dict:
                     ev_dt_pt = ev.timestamp.astimezone(_LOCAL_TZ) if ev.timestamp else _dt.now(_LOCAL_TZ)
                     ev_hm_pt = ev_dt_pt.strftime("%H:%M")
                     ev_time_label = ev_dt_pt.strftime("%A %H:%M PT")
+                    hh_grace_prompt = perim_svc_pre.get_household_driveway_grace()[0]
+                    night_flex_window = (ev_hm_pt >= "19:30" or ev_hm_pt <= "08:30") and (
+                        not recent_household_car_arrival and not hh_grace_prompt
+                    )
                     predawn_flex_hint = (
-                        ", OR during this early-morning overnight delivery window (03:30–08:30 PT) a Flex courier walking directly from the street/curb toward the front porch carrying a brown kraft mailer, white poly mailer, or shipping parcel + handheld phone/scanner (NEVER when interacting with parked driveway cars)"
-                        if ("03:30" <= ev_hm_pt <= "08:30")
+                        ", OR during this evening/overnight Flex delivery window (19:30–08:30 PT) a courier walking directly from the street/curb toward the front porch carrying a brown kraft mailer, white poly mailer, or shipping parcel + handheld phone/scanner (including from a personal sedan/hatchback stopped at the curb; NEVER when interacting with parked driveway cars)"
+                        if night_flex_window
                         else ""
                     )
 
@@ -897,7 +952,7 @@ async def deep_inspect_detection(event_id: int) -> dict:
                         "If a person is walking an animal on a sidewalk/leash, classify sub_type as 'dog' and mention the owner/leash in summary. "
                         "If a small four-legged animal is alone on the driveway/pavement with NO person or leash visible, classify sub_type as 'cat'. "
                         "Populate 'plate' ONLY when 'category' is 'vehicle' (an actively moving/arriving/departing vehicle with a legible plate; omit the central Oregon tree icon between digits and letters). For all person, delivery, or animal detections, ALWAYS set 'plate' to 'NONE' (NEVER read license plates off parked background cars). "
-                        f"Set 'carrier' to one of {active_rule_names} when clear delivery/service evidence is visible across Image 1 (subject crop) and Image 2 (wide driveway/street context): LANDSCAPERS (mowers/blowers/trimmers/crew vests), AMAZON (Amazon smile arrow logo OR two-tone sky-blue/cyan and dark-navy reflective delivery vest with horizontal silver/grey stripes — NOTE: at night under camera floodlight/IR, the vest's retroreflective bands glow/bloom intensely bright white over light-blue vest fabric — especially when carrying brown/white parcels or mailers, OR stepping out of a commercial cargo/Sprinter delivery van stopped at the curb in Image 2{predawn_flex_hint}), UPS/FEDEX/USPS (branded carrier vest/uniform, delivery van/truck at curb, or shipping parcel + scanner), or FOOD_DELIVERY (ONLY when a courier approaches from the street holding an insulated rectangular red/black thermal pizza/food bag or flat horizontal cardboard pizza boxes — NEVER set FOOD_DELIVERY for empty-handed walkers, children, restaurant logo T-shirts, drinks/cans, laundry baskets, or people interacting with parked driveway cars); otherwise set 'carrier' to 'NONE'. "
+                        f"Set 'carrier' to one of {active_rule_names} when clear delivery/service evidence is visible across Image 1 (subject crop) and Image 2 (wide driveway/street context): LANDSCAPERS (mowers/blowers/trimmers/crew vests), AMAZON (Amazon smile arrow logo OR two-tone sky-blue/cyan and dark-navy reflective delivery vest with horizontal silver/grey stripes — NOTE: at night under camera floodlight/IR, the vest's retroreflective bands glow/bloom intensely bright white over light-blue vest fabric, whether arriving in a commercial Sprinter cargo van OR a personal Flex car stopped at the curb — especially when carrying brown/white parcels or mailers{predawn_flex_hint}), UPS/FEDEX/USPS (branded carrier vest/uniform, delivery van/truck at curb, or shipping parcel + scanner), or FOOD_DELIVERY (ONLY when a courier approaches from the street holding an insulated rectangular red/black thermal pizza/food bag or flat horizontal cardboard pizza boxes — NEVER set FOOD_DELIVERY for empty-handed walkers, children, restaurant logo T-shirts, drinks/cans, laundry baskets, or people interacting with parked driveway cars); otherwise set 'carrier' to 'NONE'. "
                         "CRITICAL GUARDRAIL: Residents rolling wheeled curbside trash, recycling, or yard-waste bins (blue, black, green, or gray plastic carts with lids/wheels) or carrying open plastic laundry baskets are household activity ('category': 'person', 'carrier': 'NONE'). "
                         "Set 'household_car_unloading' to true ONLY when a person is actively loading or unloading groceries, bags, car seats, or children through a visibly OPEN side door or OPEN rear trunk/hatch of a parked driveway vehicle (NEVER set true for couriers carrying branded packages/thermal bags from the street, and NEVER set true for someone merely walking past or pulling closed door handles). "
                         "Set 'school_commuter' to true ONLY if the subject is a student/youth wearing a school backpack who is casually walking along the public sidewalk or exiting away toward the street with NO package delivery and NO tampering with vehicles/house. "
@@ -972,7 +1027,36 @@ async def deep_inspect_detection(event_id: int) -> dict:
                                 ev.full_label = f"{ev.motion_slot}_person{'_BREACH' if in_tripwire else ''}"
 
                             # Purge confirmed inanimate VLM false alarms before any alert can fire
-                            if (not valid_target or vlm_cat == "false_alarm") and not recognized_face:
+                            # (never purge if summary explicitly describes a human/courier or high-conf tripwire person)
+                            sum_low_fa = summary.lower()
+                            has_human_cue = any(
+                                w in sum_low_fa
+                                for w in (
+                                    "person",
+                                    "man",
+                                    "woman",
+                                    "courier",
+                                    "driver",
+                                    "delivery",
+                                    "vest",
+                                    "walking",
+                                    "package",
+                                    "parcel",
+                                    "figure",
+                                    "pedestrian",
+                                )
+                            )
+                            high_conf_tripwire_person = (
+                                ev.category == "person"
+                                and in_tripwire
+                                and float(ev.confidence or 0.0) >= 0.62
+                            )
+                            if (
+                                (not valid_target or vlm_cat == "false_alarm")
+                                and not recognized_face
+                                and not has_human_cue
+                                and not high_conf_tripwire_person
+                            ):
                                 if face_info and face_info.get("auto_enrolled") and str(face_info.get("name", "")).startswith("VISITOR_"):
                                     await session.execute(delete(_KnownFace).where(_KnownFace.name == face_info["name"]))
                                 await session.execute(delete(DetectionEvent).where(DetectionEvent.id == ev.id))
@@ -1080,7 +1164,7 @@ async def deep_inspect_detection(event_id: int) -> dict:
                                             DetectionEvent.category == "delivery",
                                             DetectionEvent.sub_type.ilike(f"%{carrier}%"),
                                             DetectionEvent.timestamp >= ev.timestamp - _td(seconds=60),
-                                            DetectionEvent.timestamp <= ev.timestamp + _td(seconds=10),
+                                            DetectionEvent.timestamp <= ev.timestamp + _td(seconds=60),
                                         )
                                         .limit(1)
                                     )
@@ -1155,6 +1239,63 @@ async def deep_inspect_detection(event_id: int) -> dict:
                                 ai_notes_out = f"{face_prefix}{plate_prefix}[RTX 3060 Ti // {chosen_vlm}] {summary}"
                 except Exception as e:
                     print(f"[DEEP INSPECT VLM ERROR] {e}")
+
+            # CPU Edge Amazon Vest Fallback when Windows RTX 3060 Ti (.223) is asleep/offline:
+            # Recognizes signature two-tone sky-blue/cyan Amazon vests with retroreflective safety stripes
+            # so overnight/pre-dawn deliveries still classify and alert as 📦 DELIVERY: AMAZON without VLM.
+            if (
+                not vlm_succeeded
+                and ev.camera_id == "annke_1"
+                and ev.category == "person"
+                and face_role not in ("whitelist", "watchlist", "watchlist_auto")
+                and os.path.exists(crop_path)
+            ):
+                hh_edge_grace = perim_svc_pre.get_household_driveway_grace()[0]
+                if not hh_edge_grace and _detect_edge_amazon_vest(crop_path):
+                    rule_map_edge = {r["id"]: r for r in rules}
+                    amz_rule = rule_map_edge.get("AMAZON")
+                    if amz_rule:
+                        recent_edge_amz = False
+                        if ev.timestamp:
+                            re_q = await session.execute(
+                                select(DetectionEvent.id)
+                                .where(
+                                    DetectionEvent.camera_id == ev.camera_id,
+                                    DetectionEvent.id != ev.id,
+                                    DetectionEvent.category == "delivery",
+                                    DetectionEvent.sub_type.ilike("%AMAZON%"),
+                                    DetectionEvent.timestamp >= ev.timestamp - _td(seconds=60),
+                                    DetectionEvent.timestamp <= ev.timestamp + _td(seconds=60),
+                                )
+                                .limit(1)
+                            )
+                            recent_edge_amz = re_q.scalar_one_or_none() is not None
+                        if not recent_edge_amz:
+                            _record_delivery_sighting("AMAZON", _dt.now(_tz.utc).isoformat())
+                        if face_info and face_info.get("auto_enrolled") and str(face_info.get("name", "")).startswith("VISITOR_"):
+                            vf_rows_e = (
+                                await session.execute(select(_KnownFace).where(_KnownFace.name == face_info["name"]))
+                            ).scalars().all()
+                            for vf_e in vf_rows_e:
+                                if vf_e.sample_crop and str(vf_e.sample_crop).startswith("/face_crops/"):
+                                    dcrop_e = f"/tmp/command_faces/{os.path.basename(vf_e.sample_crop)}"
+                                    if os.path.exists(dcrop_e):
+                                        try:
+                                            os.remove(dcrop_e)
+                                        except OSError:
+                                            pass
+                                await session.execute(delete(_KnownFace).where(_KnownFace.id == vf_e.id))
+                            recognized_face = None
+                            face_role = None
+                        ev.category = "delivery"
+                        if amz_rule.get("alert_mode") == "silent":
+                            ev.sub_type = "🔇 SERVICE: AMAZON"
+                            ev.full_label = f"{ev.motion_slot}_SERVICE_AMAZON"
+                        else:
+                            ev.sub_type = "📦 DELIVERY: AMAZON"
+                            ev.full_label = f"{ev.motion_slot}_DELIVERY_AMAZON"
+                        conf_pct_e = int(round(float(ev.confidence or 0.0) * 100))
+                        ai_notes_out = f"📦 [EDGE VEST ID] Amazon reflective delivery vest detected on driveway ({conf_pct_e}% conf)"
 
             upper_sub = (ev.sub_type or "").upper()
             upper_lbl = (ev.full_label or "").upper()
@@ -1404,7 +1545,8 @@ async def deep_inspect_detection(event_id: int) -> dict:
 
             await session.commit()
 
-            asyncio.create_task(_evaluate_best_confidence_push(ev.id, face_role, recognized_face))
+            if not silent_push:
+                asyncio.create_task(_evaluate_best_confidence_push(ev.id, face_role, recognized_face))
 
             return {
                 "id": ev.id,
@@ -1415,6 +1557,47 @@ async def deep_inspect_detection(event_id: int) -> dict:
                 "ai_notes": ai_notes_out,
                 "engine": f"RTX 3060 Ti // {chosen_vlm}" if vlm_succeeded else "EDGE_FALLBACK",
             }
+
+
+async def reconcile_offline_edge_detections(max_batch: int = 8) -> int:
+    """
+    Reconciles recent (<18h) '[YOLOv8s EDGE]' fallback cards:
+    - When the Windows RTX 3060 Ti VLM node wakes back up, silently re-inspects all recent edge cards.
+    - Even while the GPU node is asleep, upgrades any uninspected driveway Amazon reflective-vest crop
+      via _detect_edge_amazon_vest() so overnight deliveries immediately appear as 📦 DELIVERY: AMAZON.
+    """
+    gpu_online, models = await probe_workstation_ollama()
+    vlm_ready = bool(gpu_online and pick_best_vlm(models))
+
+    cutoff = _dt.now(_tz.utc) - _td(hours=18)
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(
+            select(DetectionEvent)
+            .where(
+                DetectionEvent.timestamp >= cutoff,
+                DetectionEvent.ai_notes.like("%[YOLOv8s EDGE]%"),
+            )
+            .order_by(DetectionEvent.timestamp.asc())
+            .limit(max_batch)
+        )
+        rows = list(res.scalars().all())
+
+    target_ids: list[int] = []
+    for r in rows:
+        if vlm_ready:
+            target_ids.append(int(r.id))
+        elif r.camera_id == "annke_1" and r.category == "person":
+            snap_id = (r.attributes or "").split("|")[0].strip()
+            c_path = f"{SNAPSHOT_DIR}/crop_{snap_id}" if snap_id else ""
+            if c_path and _detect_edge_amazon_vest(c_path):
+                target_ids.append(int(r.id))
+
+    upgraded = 0
+    for eid in target_ids:
+        out = await deep_inspect_detection(eid, silent_push=True)
+        if "[YOLOv8s EDGE]" not in str(out.get("ai_notes") or ""):
+            upgraded += 1
+    return upgraded
 
 
 async def process_command_prompt(prompt: str) -> dict:

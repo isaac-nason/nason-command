@@ -286,6 +286,7 @@ class TrueDisplacementTracker:
         cam_zones: list,
         stream_name: str = "",
         away_mode: bool = False,
+        light_transition_active: bool = False,
     ) -> tuple[list[dict], list[dict]]:
         now = time.time()
         self.tracks = {s: t for s, t in self.tracks.items() if now - t["last_seen"] < 25.0}
@@ -301,12 +302,12 @@ class TrueDisplacementTracker:
         assigned: list[tuple[int, dict]] = []
         used_slots: set[int] = set()
 
-        for max_dist in (0.055, 0.32):
+        for max_dist in (0.055, 0.34):
             for det in list(unmatched_dets):
                 cx, cy = det["x"] + det["w"] / 2.0, det["y"] + det["h"] / 2.0
                 best_slot, best_d = None, max_dist
                 for slot, track in self.tracks.items():
-                    max_gap = 3.2 if track["category"] == "person" else 1.8
+                    max_gap = 3.6 if track["category"] == "person" else 1.8
                     if slot in used_slots or track["category"] != det["category"] or (now - track["last_seen"] > max_gap):
                         continue
                     dist = math.hypot(cx - track["cx"], cy - track["cy"])
@@ -352,16 +353,16 @@ class TrueDisplacementTracker:
                 tr["pending_tripwire"] = True
 
             hist = tr["history"]
-            min_hist_len = 3 if det["confidence"] < 0.42 else 2
-            if len(hist) < min_hist_len:
+            if len(hist) < 2:
                 continue
 
-            if bbox_intersection_ratio(det, motion_boxes) < (0.25 if det["category"] == "vehicle" else 0.012):
-                continue
+            if not light_transition_active:
+                if bbox_intersection_ratio(det, motion_boxes) < (0.25 if det["category"] == "vehicle" else 0.010):
+                    continue
 
             oldest_cx, oldest_cy, _, _ = hist[0]
             net_disp = math.hypot(tr["cx"] - oldest_cx, tr["cy"] - oldest_cy)
-            min_net_disp = 0.038 if det["category"] == "vehicle" else (0.035 if det["confidence"] < 0.42 else 0.018)
+            min_net_disp = 0.038 if det["category"] == "vehicle" else (0.024 if det["confidence"] < 0.35 else 0.016)
             if net_disp < min_net_disp or det.get("step_disp", 0.0) < (0.008 if det["category"] == "vehicle" else 0.004):
                 continue
 
@@ -572,19 +573,21 @@ class EdgeCVEngine:
         for g in self.grabbers:
             g.stop()
 
-    def _run_yolo(self, frame: np.ndarray, low_light: bool = False) -> list[dict]:
+    def _run_yolo(self, frame: np.ndarray, low_light: bool = False, ir_night: bool = False) -> list[dict]:
         blob = cv2.resize(frame, (640, 640))
         if low_light:
             lab = cv2.cvtColor(blob, cv2.COLOR_BGR2LAB)
             l_ch, a_ch, b_ch = cv2.split(lab)
-            l_ch = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l_ch)
+            # Gentle 1.5 clipLimit in monochrome IR prevents blowing out retroreflective courier vests
+            clip_lim = 1.5 if ir_night else 2.0
+            l_ch = cv2.createCLAHE(clipLimit=clip_lim, tileGridSize=(8, 8)).apply(l_ch)
             blob = cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
         blob = cv2.cvtColor(blob, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         blob = np.transpose(blob, (2, 0, 1))[np.newaxis, ...]
         with self.infer_lock:
             preds = self.ort_session.run(None, {self.input_name: blob})[0][0].T
 
-        score_gate = 0.30 if low_light else 0.42
+        score_gate = 0.27 if low_light else 0.42
         target_ids = list(YOLO_CLASS_MAP.keys())
         class_scores = preds[:, 4:]
         best_class_idxs = np.argmax(class_scores, axis=1)
@@ -608,11 +611,14 @@ class EdgeCVEngine:
                 w, h = min(1.0 - x, w), min(1.0 - y, h)
                 category, sub_type = YOLO_CLASS_MAP[int(filtered_classes[int(i)])]
                 conf = float(filtered_scores[int(i)])
-                min_cat_conf = 0.31 if (low_light and category == "person") else MIN_CONF_BY_CATEGORY.get(category, 0.45)
+                min_cat_conf = 0.28 if (low_light and category == "person") else MIN_CONF_BY_CATEGORY.get(category, 0.45)
                 if conf < min_cat_conf:
                     continue
                 area = w * h
-                if (category == "person" and (h < 0.055 or area < 0.0020)) or (category == "vehicle" and (w < 0.045 or area < 0.0025)) or (category == "animal" and area < 0.0025):
+                edge_clipped_person = category == "person" and (x + w >= 0.965 or y + h >= 0.985 or x <= 0.015)
+                min_p_h = 0.048 if edge_clipped_person else 0.055
+                min_p_area = 0.0013 if edge_clipped_person else 0.0020
+                if (category == "person" and (h < min_p_h or area < min_p_area)) or (category == "vehicle" and (w < 0.045 or area < 0.0025)) or (category == "animal" and area < 0.0025):
                     continue
                 results.append({"category": category, "sub_type": sub_type, "confidence": conf, "x": x, "y": y, "w": w, "h": h, "area": area})
         return results
@@ -654,72 +660,126 @@ class EdgeCVEngine:
         tracker = TrueDisplacementTracker()
         parked_registry = ParkedVehicleRegistry()
         last_processed_time = 0.0
+        prev_ir_night: bool | None = None
+        prev_full_luma: float | None = None
+        fast_adapt_frames = 0
+        light_transition_until = 0.0
 
         while self.running:
-            time.sleep(0.14)
-            frame, f_time = grabber.get_latest()
-            if frame is None or f_time <= last_processed_time:
-                continue
-            last_processed_time = f_time
+            try:
+                time.sleep(0.14)
+                frame, f_time = grabber.get_latest()
+                if frame is None or f_time <= last_processed_time:
+                    continue
+                last_processed_time = f_time
+                now_w = time.time()
 
-            small_bgr = cv2.resize(frame, (640, 360))
-            small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
-            # Measure lower/right walkway luma so dark shadowed walkways beside a bright white parked SUV trigger low-light YOLO boost
-            walkway_roi = small_gray[110:, 340:] if stream_name == "annke_1" else small_gray[90:, :]
-            is_low_light = float(np.median(walkway_roi)) < 75.0
-            mog_input = cv2.GaussianBlur(clahe_mog.apply(small_gray), (5, 5), 0)
-            fg_mask = cv2.dilate(cv2.morphologyEx(bg_sub.apply(mog_input, learningRate=0.004), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)), None, iterations=2)
-            contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            min_contour_area = 48 if is_low_light else 85
-            motion_boxes = [
-                (mx / 640.0, my / 360.0, mw / 640.0, mh / 360.0)
-                for c in contours if cv2.contourArea(c) >= min_contour_area
-                for mx, my, mw, mh in [cv2.boundingRect(c)]
-            ]
-            cam_zones = self.get_zones(stream_name)
-            if not motion_boxes:
-                active_out, _ = tracker.update(frame, [], [], cam_zones, stream_name=stream_name, away_mode=self.away_mode)
+                small_bgr = cv2.resize(frame, (640, 360))
+                small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+                small_hsv_s = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2HSV)[:, :, 1]
+                # Monochrome IR night vision has ~0 color saturation even when 850nm IR LEDs brighten foreground concrete > 130 luma
+                is_ir_night = float(np.mean(small_hsv_s)) < 14.0
+                full_luma = float(np.median(small_gray))
+                walkway_roi = small_gray[110:, 340:] if stream_name == "annke_1" else small_gray[90:, :]
+                upper_roi = small_gray[36:170, 220:] if stream_name == "annke_1" else walkway_roi
+                is_low_light = (
+                    is_ir_night
+                    or float(np.median(walkway_roi)) < 82.0
+                    or (stream_name == "annke_1" and float(np.median(upper_roi)) < 72.0)
+                )
+
+                # Detect hardware IR <-> SMART white-floodlight transitions so MOG2 re-locks in ~0.6s instead of blinding for 35s
+                if prev_ir_night is not None and (
+                    prev_ir_night != is_ir_night or abs(full_luma - (prev_full_luma or full_luma)) >= 22.0
+                ):
+                    fast_adapt_frames = 4
+                    light_transition_until = now_w + 6.0
+                prev_ir_night = is_ir_night
+                prev_full_luma = full_luma
+
+                mog_lr = 0.35 if fast_adapt_frames > 0 else 0.004
+                if fast_adapt_frames > 0:
+                    fast_adapt_frames -= 1
+
+                mog_input = cv2.GaussianBlur(clahe_mog.apply(small_gray), (5, 5), 0)
+                fg_mask = cv2.dilate(
+                    cv2.morphologyEx(bg_sub.apply(mog_input, learningRate=mog_lr), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)),
+                    None,
+                    iterations=2,
+                )
+                contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                min_contour_area = 44 if is_low_light else 85
+                motion_boxes = [
+                    (mx / 640.0, my / 360.0, mw / 640.0, mh / 360.0)
+                    for c in contours if cv2.contourArea(c) >= min_contour_area
+                    for mx, my, mw, mh in [cv2.boundingRect(c)]
+                ]
+                in_light_transition = now_w < light_transition_until
+                cam_zones = self.get_zones(stream_name)
+                if not motion_boxes and not in_light_transition:
+                    active_out, _ = tracker.update(
+                        frame, [], [], cam_zones, stream_name=stream_name, away_mode=self.away_mode
+                    )
+                    self.latest_detections[stream_name] = active_out
+                    continue
+
+                # Test ground-contact foot level (y + 0.90*h) for pedestrians so standing couriers on the upper driveway
+                # or right-side entry walkway aren't clipped when their upper torso projects above the street curb horizon.
+                candidate_detections = [
+                    det for det in self._run_yolo(frame, low_light=is_low_light or in_light_transition, ir_night=is_ir_night)
+                    if not any(
+                        z["zone_type"] == "exclusion"
+                        and point_in_polygon(
+                            det["x"] + det["w"] * 0.5,
+                            det["y"] + det["h"] * (0.90 if det["category"] == "person" else 0.50),
+                            z["points"],
+                        )
+                        for z in cam_zones
+                    )
+                ]
+                candidate_detections = parked_registry.filter_and_lock_vehicles(candidate_detections)
+                # Only upgrade 'cat' -> 'dog' if a person is also in the frame walking it on a leash.
+                # If no person is in frame and YOLO detects 'bird' on the lower driveway pavement (y > 0.35), classify as 'cat'.
+                has_person_in_frame = any(d["category"] == "person" for d in candidate_detections)
+                for d in candidate_detections:
+                    if d["category"] == "animal":
+                        if d["sub_type"] == "cat" and has_person_in_frame:
+                            d["sub_type"] = "dog"
+                        elif d["sub_type"] == "bird" and not has_person_in_frame and (d["y"] + d["h"]) > 0.35:
+                            d["sub_type"] = "cat"
+                candidate_detections.sort(key=lambda d: d["area"], reverse=True)
+
+                active_out, db_events = tracker.update(
+                    frame,
+                    candidate_detections,
+                    motion_boxes,
+                    cam_zones,
+                    stream_name=stream_name,
+                    away_mode=self.away_mode,
+                    light_transition_active=in_light_transition,
+                )
+                now_heat = time.time()
+                if now_heat - self.last_heat_sample.get(stream_name, 0.0) >= 0.55:
+                    sampled_any = False
+                    for det in active_out:
+                        self.heatmap_traces[stream_name].append({
+                            "x": round(det["x"] + det["w"] * 0.5, 4),
+                            "y": round(det["y"] + (det["h"] * 0.88 if det["category"] in ("person", "animal") else det["h"] * 0.5), 4),
+                            "category": det["category"],
+                            "breach": bool(det.get("breach", False)),
+                            "ts": now_heat,
+                        })
+                        sampled_any = True
+                    if sampled_any:
+                        self.last_heat_sample[stream_name] = now_heat
+
                 self.latest_detections[stream_name] = active_out
-                continue
-
-            candidate_detections = [
-                det for det in self._run_yolo(frame, low_light=is_low_light)
-                if not any(z["zone_type"] == "exclusion" and point_in_polygon(det["x"] + det["w"] / 2.0, det["y"] + det["h"] / 2.0, z["points"]) for z in cam_zones)
-            ]
-            candidate_detections = parked_registry.filter_and_lock_vehicles(candidate_detections)
-            # Only upgrade 'cat' -> 'dog' if a person is also in the frame walking it on a leash.
-            # If no person is in frame and YOLO detects 'bird' on the lower driveway pavement (y > 0.35), classify as 'cat'.
-            has_person_in_frame = any(d["category"] == "person" for d in candidate_detections)
-            for d in candidate_detections:
-                if d["category"] == "animal":
-                    if d["sub_type"] == "cat" and has_person_in_frame:
-                        d["sub_type"] = "dog"
-                    elif d["sub_type"] == "bird" and not has_person_in_frame and (d["y"] + d["h"]) > 0.35:
-                        d["sub_type"] = "cat"
-            candidate_detections.sort(key=lambda d: d["area"], reverse=True)
-
-            active_out, db_events = tracker.update(
-                frame, candidate_detections, motion_boxes, cam_zones, stream_name=stream_name, away_mode=self.away_mode
-            )
-            now_heat = time.time()
-            if now_heat - self.last_heat_sample.get(stream_name, 0.0) >= 0.55:
-                sampled_any = False
-                for det in active_out:
-                    self.heatmap_traces[stream_name].append({
-                        "x": round(det["x"] + det["w"] * 0.5, 4),
-                        "y": round(det["y"] + (det["h"] * 0.88 if det["category"] in ("person", "animal") else det["h"] * 0.5), 4),
-                        "category": det["category"],
-                        "breach": bool(det.get("breach", False)),
-                        "ts": now_heat,
-                    })
-                    sampled_any = True
-                if sampled_any:
-                    self.last_heat_sample[stream_name] = now_heat
-
-            self.latest_detections[stream_name] = active_out
-            if db_events and self.is_camera_recording(stream_name):
-                self._save_snapshots_and_clips(stream_name, grabber, frame, db_events)
-                asyncio.run_coroutine_threadsafe(self.event_queue.put((stream_name, db_events)), self.loop)
+                if db_events and self.is_camera_recording(stream_name):
+                    self._save_snapshots_and_clips(stream_name, grabber, frame, db_events)
+                    asyncio.run_coroutine_threadsafe(self.event_queue.put((stream_name, db_events)), self.loop)
+            except Exception as worker_err:
+                print(f"[CV WORKER WARNING] {stream_name}: {worker_err}")
+                time.sleep(0.5)
 
 
 async def db_persistence_worker(event_queue: asyncio.Queue):
@@ -999,6 +1059,7 @@ async def health_and_sitrep_worker(cv_engine: EdgeCVEngine):
     except Exception as e:
         print(f"[BOOT SITREP WARNING] {e}")
 
+    last_edge_reconcile_ts = 0.0
     while True:
         try:
             now = time.time()
@@ -1007,6 +1068,12 @@ async def health_and_sitrep_worker(cv_engine: EdgeCVEngine):
                 from app.main import drain_reviewed_action_queue
 
                 await drain_reviewed_action_queue()
+
+            if (now - last_edge_reconcile_ts) >= 90.0:
+                last_edge_reconcile_ts = now
+                from app.agent.orchestrator import reconcile_offline_edge_detections
+
+                await reconcile_offline_edge_detections(max_batch=6)
 
             cfg = await get_push_config()
             cv_engine.set_away_and_mute_state(
