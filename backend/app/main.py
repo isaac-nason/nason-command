@@ -3,6 +3,7 @@ import base64
 import glob
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
@@ -314,19 +315,22 @@ async def purge_routine_walkers_and_scrub_notes() -> dict:
                 await session.execute(delete(DetectionEvent).where(DetectionEvent.id == ev.id))
                 purged_count += 1
             else:
-                # Revert any sidewalk non-breach cards falsely tagged by the retired '[EDGE VEST ID]' heuristic
+                # Revert any sidewalk non-breach cards falsely tagged '[EDGE VEST ID]' or '🏠 HOUSEHOLD ACTIVITY'
+                cx_e = float(ev.bbox_x or 0.0) + float(ev.bbox_w or 0.0) * 0.5
+                fy_e = float(ev.bbox_y or 0.0) + float(ev.bbox_h or 0.0) * 0.95
+                on_sw_e = fy_e <= (0.34 + max(0.0, cx_e - 0.62) * 0.52)
                 if (
                     ev.camera_id == "annke_1"
-                    and ev.category == "delivery"
-                    and "[EDGE VEST ID]" in (ev.ai_notes or "")
+                    and on_sw_e
+                    and (
+                        (ev.category == "delivery" and "[EDGE VEST ID]" in (ev.ai_notes or ""))
+                        or (ev.category == "person" and ev.sub_type == "🏠 HOUSEHOLD ACTIVITY")
+                    )
                 ):
-                    cx_e = float(ev.bbox_x or 0.0) + float(ev.bbox_w or 0.0) * 0.5
-                    fy_e = float(ev.bbox_y or 0.0) + float(ev.bbox_h or 0.0) * 0.95
-                    on_sw_e = fy_e <= (0.34 + max(0.0, cx_e - 0.62) * 0.52)
                     has_dw_sib = any(
                         o.id != ev.id
                         and o.camera_id == "annke_1"
-                        and o.category == "delivery"
+                        and o.category == ev.category
                         and o.timestamp
                         and ev.timestamp
                         and abs((o.timestamp - ev.timestamp).total_seconds()) <= 60.0
@@ -334,7 +338,7 @@ async def purge_routine_walkers_and_scrub_notes() -> dict:
                         > (0.34 + max(0.0, (float(o.bbox_x or 0.0) + float(o.bbox_w or 0.0) * 0.5) - 0.62) * 0.52)
                         for o in all_rows
                     )
-                    if on_sw_e and not has_dw_sib:
+                    if not has_dw_sib:
                         slot_p = ev.motion_slot or "Motion_1"
                         conf_p = int(round(float(ev.confidence or 0.0) * 100))
                         ev.category = "person"
@@ -347,8 +351,13 @@ async def purge_routine_walkers_and_scrub_notes() -> dict:
                         continue
 
                 old_note = ev.ai_notes or ""
+                new_note = re.sub(
+                    r"^(🏠\s*\[Auto-shielded:[^\]]*\]\s*){2,}",
+                    r"\1",
+                    old_note,
+                )
                 new_note = (
-                    old_note.replace("[PLATE: ABC1234 OR NONE] ", "")
+                    new_note.replace("[PLATE: ABC1234 OR NONE] ", "")
                     .replace("[PLATE: ABC1234] ", "")
                     .replace("[PLATE: NONE] ", "")
                 )

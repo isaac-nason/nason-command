@@ -1235,9 +1235,14 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
             # Converts blurry/back-turned driveway 'person' breach cards during active household unloading
             # (YoLink Front/Garage Door egress, 15m post-arrival of 🏠 vehicle / family Face ID, or VLM open-door
             # unloading outside 00:00–05:30 PT) into emerald 🏠 HOUSEHOLD ACTIVITY cards with zero push spam.
+            # Strictly requires in_tripwire (never relabels public-sidewalk walkers) and live-event age for live door grace.
+            is_live_event = (not silent_push) and (
+                not ev.timestamp or abs(time.time() - ev.timestamp.timestamp()) <= 90.0
+            )
             if (
                 ev.camera_id == "annke_1"
                 and ev.category == "person"
+                and in_tripwire
                 and face_role not in ("whitelist", "watchlist", "watchlist_auto")
                 and "WATCHLIST" not in upper_sub
                 and perim_svc_di.alarm_state == "disarmed"
@@ -1247,7 +1252,9 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                     time.time() >= float(getattr(push_cfg_di, "away_armed_at", 0.0) or 0.0)
                 )
                 if not away_di:
-                    hh_active, _, hh_reason = perim_svc_di.get_household_driveway_grace()
+                    hh_active, _, hh_reason = (
+                        perim_svc_di.get_household_driveway_grace() if is_live_event else (False, 0, "")
+                    )
                     vlm_unload_ok = False
                     if vlm_succeeded and locals().get("household_car_unloading") and ev.timestamp:
                         hm_now = ev.timestamp.astimezone(_LOCAL_TZ).strftime("%H:%M")
@@ -1280,10 +1287,11 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                             if hh_active
                             else ("Recent household arrival" if recent_hh_db else "Parked vehicle unloading")
                         )
-                        if hh_active:
-                            perim_svc_di.note_household_driveway_activity(shield_label, is_extension=True)
-                        else:
-                            perim_svc_di.note_household_driveway_activity(shield_label, duration_sec=720.0)
+                        if is_live_event:
+                            if hh_active:
+                                perim_svc_di.note_household_driveway_activity(shield_label, is_extension=True)
+                            else:
+                                perim_svc_di.note_household_driveway_activity(shield_label, duration_sec=720.0)
 
                         if face_info and face_info.get("auto_enrolled") and str(face_info.get("name", "")).startswith("VISITOR_"):
                             vf_rows = (
@@ -1304,8 +1312,13 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                         ev.sub_type = "🏠 HOUSEHOLD ACTIVITY"
                         ev.full_label = f"{ev.motion_slot}_HOUSEHOLD_ACTIVITY"
                         if ai_notes_out:
-                            clean_prev = re.sub(r"^🧬\s*\[VISITOR_\d+[^\]]*\]\s*", "", ai_notes_out).replace("🚨 [BREACH] ", "").strip()
-                            ai_notes_out = f"🏠 [Auto-shielded: {shield_label}] {clean_prev}"
+                            clean_prev = re.sub(r"^(?:🏠\s*\[Auto-shielded:[^\]]*\]\s*)+", "", ai_notes_out)
+                            clean_prev = re.sub(r"^🧬\s*\[VISITOR_\d+[^\]]*\]\s*", "", clean_prev).replace("🚨 [BREACH] ", "").strip()
+                            ai_notes_out = (
+                                f"🏠 [Auto-shielded: {shield_label}] {clean_prev}"
+                                if clean_prev
+                                else f"🏠 [Auto-shielded: {shield_label}] Household driveway activity"
+                            )
                         else:
                             ai_notes_out = f"🏠 [Auto-shielded: {shield_label}] Household driveway activity"
 
@@ -1323,7 +1336,9 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                     time.time() >= float(getattr(push_cfg_veh, "away_armed_at", 0.0) or 0.0)
                 )
                 if not away_veh:
-                    hh_veh_active, _, hh_veh_reason = perim_svc_di.get_household_driveway_grace()
+                    hh_veh_active, _, hh_veh_reason = (
+                        perim_svc_di.get_household_driveway_grace() if is_live_event else (False, 0, "")
+                    )
                     is_departing_stall = False
                     ev_hm_di = ev.timestamp.astimezone(_LOCAL_TZ).strftime("%H:%M") if ev.timestamp else "12:00"
                     if ev.timestamp and not ("00:30" <= ev_hm_di <= "04:45"):
@@ -1349,7 +1364,13 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                         ev.sub_type = "🏠 HOUSEHOLD VEHICLE DEPARTURE"
                         ev.full_label = f"{ev.motion_slot}_HOUSEHOLD_VEHICLE"
                         if ai_notes_out:
-                            ai_notes_out = f"🏠 [Auto-shielded: {dep_reason}] " + ai_notes_out.replace("🚨 [BREACH] ", "").strip()
+                            clean_v_prev = re.sub(r"^(?:🏠\s*\[Auto-shielded:[^\]]*\]\s*)+", "", ai_notes_out)
+                            clean_v_prev = clean_v_prev.replace("🚨 [BREACH] ", "").strip()
+                            ai_notes_out = (
+                                f"🏠 [Auto-shielded: {dep_reason}] {clean_v_prev}"
+                                if clean_v_prev
+                                else f"🏠 [Auto-shielded: {dep_reason}] Household vehicle departure"
+                            )
                         else:
                             ai_notes_out = f"🏠 [Auto-shielded: {dep_reason}] Household vehicle departure"
 
@@ -1478,10 +1499,14 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
             }
 
 
+_RECONCILE_ATTEMPTED_IDS: set[int] = set()
+
+
 async def reconcile_offline_edge_detections(max_batch: int = 8) -> int:
     """
     When the Windows RTX 3060 Ti VLM node wakes back up, silently re-inspects recent (<18h)
-    '[YOLOv8s EDGE]' fallback cards through Qwen2.5-VL without firing stale push notifications.
+    '[YOLOv8s EDGE]' fallback cards through Qwen2.5-VL (at most once per event ID) without
+    firing stale push notifications.
     """
     gpu_online, models = await probe_workstation_ollama()
     if not gpu_online or not pick_best_vlm(models):
@@ -1496,15 +1521,18 @@ async def reconcile_offline_edge_detections(max_batch: int = 8) -> int:
                 DetectionEvent.ai_notes.like("%[YOLOv8s EDGE]%"),
             )
             .order_by(DetectionEvent.timestamp.asc())
-            .limit(max_batch)
+            .limit(40)
         )
-        target_ids = [int(r[0]) for r in res.all()]
+        cand_ids = [int(r[0]) for r in res.all() if int(r[0]) not in _RECONCILE_ATTEMPTED_IDS][:max_batch]
 
     upgraded = 0
-    for eid in target_ids:
+    for eid in cand_ids:
+        _RECONCILE_ATTEMPTED_IDS.add(eid)
         out = await deep_inspect_detection(eid, silent_push=True)
         if "[YOLOv8s EDGE]" not in str(out.get("ai_notes") or ""):
             upgraded += 1
+    if len(_RECONCILE_ATTEMPTED_IDS) > 500:
+        _RECONCILE_ATTEMPTED_IDS.clear()
     return upgraded
 
 
