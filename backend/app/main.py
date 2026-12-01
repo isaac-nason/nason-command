@@ -314,6 +314,38 @@ async def purge_routine_walkers_and_scrub_notes() -> dict:
                 await session.execute(delete(DetectionEvent).where(DetectionEvent.id == ev.id))
                 purged_count += 1
             else:
+                # Revert any sidewalk non-breach cards falsely tagged by the retired '[EDGE VEST ID]' heuristic
+                if (
+                    ev.camera_id == "annke_1"
+                    and ev.category == "delivery"
+                    and "[EDGE VEST ID]" in (ev.ai_notes or "")
+                ):
+                    cx_e = float(ev.bbox_x or 0.0) + float(ev.bbox_w or 0.0) * 0.5
+                    fy_e = float(ev.bbox_y or 0.0) + float(ev.bbox_h or 0.0) * 0.95
+                    on_sw_e = fy_e <= (0.34 + max(0.0, cx_e - 0.62) * 0.52)
+                    has_dw_sib = any(
+                        o.id != ev.id
+                        and o.camera_id == "annke_1"
+                        and o.category == "delivery"
+                        and o.timestamp
+                        and ev.timestamp
+                        and abs((o.timestamp - ev.timestamp).total_seconds()) <= 60.0
+                        and (float(o.bbox_y or 0.0) + float(o.bbox_h or 0.0) * 0.95)
+                        > (0.34 + max(0.0, (float(o.bbox_x or 0.0) + float(o.bbox_w or 0.0) * 0.5) - 0.62) * 0.52)
+                        for o in all_rows
+                    )
+                    if on_sw_e and not has_dw_sib:
+                        slot_p = ev.motion_slot or "Motion_1"
+                        conf_p = int(round(float(ev.confidence or 0.0) * 100))
+                        ev.category = "person"
+                        ev.sub_type = "person"
+                        ev.full_label = f"{slot_p}_person"
+                        ev.ai_notes = f"[YOLOv8s EDGE] PERSON ({conf_p}% conf)"
+                        ev.attributes = f"{snap_id}|{ev.ai_notes}"[:250] if snap_id else ev.ai_notes
+                        scrubbed_notes += 1
+                        remaining_notes_blob.append((ev.sub_type or "") + " " + (ev.ai_notes or ""))
+                        continue
+
                 old_note = ev.ai_notes or ""
                 new_note = (
                     old_note.replace("[PLATE: ABC1234 OR NONE] ", "")

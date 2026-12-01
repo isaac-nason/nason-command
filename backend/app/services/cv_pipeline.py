@@ -723,15 +723,13 @@ class EdgeCVEngine:
                     self.latest_detections[stream_name] = active_out
                     continue
 
-                # Test ground-contact foot level (y + 0.90*h) for pedestrians so standing couriers on the upper driveway
-                # or right-side entry walkway aren't clipped when their upper torso projects above the street curb horizon.
                 candidate_detections = [
                     det for det in self._run_yolo(frame, low_light=is_low_light or in_light_transition, ir_night=is_ir_night)
                     if not any(
                         z["zone_type"] == "exclusion"
                         and point_in_polygon(
                             det["x"] + det["w"] * 0.5,
-                            det["y"] + det["h"] * (0.90 if det["category"] == "person" else 0.50),
+                            det["y"] + det["h"] * 0.5,
                             z["points"],
                         )
                         for z in cam_zones
