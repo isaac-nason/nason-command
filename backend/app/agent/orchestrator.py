@@ -258,6 +258,8 @@ def _match_resident_vehicle(
     candidates = [clean_p]
     if len(clean_p) == 7:
         candidates.append(clean_p[:3] + clean_p[4:])
+    if len(clean_p) > 5:
+        candidates.append(clean_p[-5:])
 
     blob_low = f"{vlm_sub or ''} {summary or ''}".lower()
     for rv in _load_resident_vehicles():
@@ -280,13 +282,16 @@ def _match_resident_vehicle(
                 if hamming <= 1:
                     return rv
 
-        # Strict visual fallback ONLY when HOME, plate was completely washed out by rain/glare,
-        # and VLM explicitly identifies the specific make/model (never generic 'white suv' alone).
+        # Strict visual fallback ONLY when HOME, plate was washed out or foreshortened at steep bumper angle,
+        # and VLM explicitly identifies the specific household make/model.
         if allow_visual_fallback and not clean_p:
             cues_low = str(rv.get("visual_cues") or "").lower()
             veh_low = str(rv.get("vehicle_label") or "").lower()
             if "subaru" in veh_low and "white" in cues_low:
                 if "subaru" in blob_low or "forester" in blob_low:
+                    return rv
+            if ("f-150" in veh_low or "f150" in veh_low) and "red" in cues_low:
+                if any(k in blob_low for k in ("f-150", "f150", "red ford", "red pickup", "maroon pickup")):
                     return rv
     return None
 
@@ -806,10 +811,19 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
             rules = _get_delivery_rules()
             active_rule_names = [r["id"] for r in rules]
 
-            lessons = _get_ai_lessons(ev.camera_id)
+            allowed_lesson_cats = (
+                {"person", "delivery"}
+                if ev.category in ("person", "delivery")
+                else ({ev.category} if ev.category else set())
+            )
+            lessons = [
+                L
+                for L in _get_ai_lessons(ev.camera_id)
+                if str(L.get("correct_category") or "").lower() in allowed_lesson_cats
+            ]
             lessons_text = "; ".join([
                 f"{L['wrong_sub_type']}->{L['correct_sub_type']} ({str(L.get('note', ''))[:120]})"
-                for L in lessons[-4:]
+                for L in lessons[-3:]
             ])
 
             img_to_send = (
@@ -836,16 +850,17 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
 
                     resident_truck_rule = (
                         "RESIDENT PARKED TRUCK — IGNORE COMPLETELY: The red pickup truck (Ford F-150) parked on the left side of the driveway belongs to the homeowner and is permanent background scenery. NEVER mention, describe, or analyze the parked red pickup truck in 'summary' or 'sub_type' unless a person is actively touching, opening, or tampering with it. "
-                        if ev.camera_id == "annke_1"
+                        if (ev.camera_id == "annke_1" and ev.category != "vehicle")
                         else ""
                     )
 
                     resident_veh_list = _load_resident_vehicles()
                     resident_veh_hint = ""
                     recent_household_car_arrival = False
+                    immediate_household_car_arrival = False
                     if ev.camera_id == "annke_1" and ev.timestamp:
                         hh_q = await session.execute(
-                            select(DetectionEvent.id)
+                            select(DetectionEvent.timestamp)
                             .where(
                                 DetectionEvent.camera_id == "annke_1",
                                 DetectionEvent.id != ev.id,
@@ -859,9 +874,14 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                     )
                                 ),
                             )
+                            .order_by(DetectionEvent.timestamp.desc())
                             .limit(1)
                         )
-                        recent_household_car_arrival = hh_q.scalar_one_or_none() is not None
+                        last_hh_ts = hh_q.scalar_one_or_none()
+                        if last_hh_ts is not None:
+                            recent_household_car_arrival = True
+                            if abs((ev.timestamp - last_hh_ts).total_seconds()) <= 180.0:
+                                immediate_household_car_arrival = True
 
                     if ev.camera_id == "annke_1" and resident_veh_list:
                         rv_parts = [
@@ -872,31 +892,58 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
 
                     ev_dt_pt = ev.timestamp.astimezone(_LOCAL_TZ) if ev.timestamp else _dt.now(_LOCAL_TZ)
                     ev_time_label = ev_dt_pt.strftime("%A %H:%M PT")
+                    notes_clause = f"Camera notes: {lessons_text}. " if lessons_text else ""
 
-                    prompt = (
-                        f"Camera '{ev.camera_id}' at {ev_time_label} (detector: {ev.category}/{ev.sub_type}). "
-                        "Image 1 is the close-up crop; Image 2 (if present) is the full scene. Grayscale = IR night vision. "
-                        f"{resident_truck_rule}{resident_veh_hint}"
-                        f"{('Camera notes: ' + lessons_text + '. ') if lessons_text else ''}"
-                        "Rules: "
-                        "1) Set valid_target=false and category='false_alarm' ONLY if no person, moving vehicle, or animal is present (empty pavement, glare, branches). "
-                        "2) Set face_visible=true ONLY if eyes/nose are clear in Image 1. "
-                        "3) Animals: sub_type='dog' if walked on leash/with owner; sub_type='cat' if small animal alone. "
-                        "4) Set plate ONLY when category='vehicle' and characters are legible (ignore central Oregon tree icon); otherwise 'NONE'. "
-                        f"5) Set carrier to one of {active_rule_names} ONLY on clear visual proof: "
-                        "AMAZON (Amazon logo, sky-blue/navy vest with horizontal silver/white reflective bands that glow bright white at night, commercial cargo van at curb, or courier walking directly from street up driveway to porch carrying a shipping box/mailer + phone/scanner), "
-                        "UPS/FEDEX/USPS (branded uniform/vest or carrier truck/van), "
-                        "FOOD_DELIVERY (courier on driveway holding an insulated thermal delivery bag or flat pizza boxes), "
-                        "LANDSCAPERS (mowers/blowers/trimmers/yard crew). "
-                        "Otherwise set carrier='NONE' (sidewalk pedestrians, dog walkers, kids/students, rolling trash/recycling bins, or people around parked driveway cars are NEVER carriers). "
-                        "6) Set household_car_unloading=true ONLY when loading/unloading items or kids through a visibly OPEN door/trunk of a parked driveway car. "
-                        "7) Set school_commuter=true ONLY for a student with a school backpack walking on the sidewalk or exiting to the street. "
-                        "Respond ONLY with JSON: "
-                        '{"valid_target": true, "face_visible": false, "school_commuter": false, "household_car_unloading": false, '
-                        '"category": "person|delivery|vehicle|animal|false_alarm", "sub_type": "person|cat|dog|white suv", '
-                        f'"plate": "NONE", "carrier": "{"|".join(active_rule_names)}|NONE", '
-                        '"summary": "Concise 10-18 word factual description of the moving subject"}'
-                    )
+                    if ev.category == "vehicle":
+                        prompt = (
+                            f"Camera '{ev.camera_id}' at {ev_time_label} (vehicle check). "
+                            "Image 1 is the vehicle crop; Image 2 (if present) is the license plate close-up. "
+                            f"{resident_veh_hint}{notes_clause}"
+                            "Evaluate the vehicle: "
+                            "1) valid_target: false ONLY if no vehicle is present (empty pavement/glare/shadows). "
+                            "2) sub_type: color and body/make (e.g. 'white subaru suv', 'red ford pickup', 'dark cargo van'). "
+                            "3) plate: exact uppercase characters ONLY if clearly legible (ignore central Oregon tree icon); otherwise 'NONE'. "
+                            "Return JSON with single values (never pipe-separated lists): "
+                            '{"valid_target": true, "face_visible": false, "school_commuter": false, "household_car_unloading": false, '
+                            '"category": "vehicle", "sub_type": "vehicle", "plate": "NONE", "carrier": "NONE", '
+                            '"summary": "Short factual description of the vehicle and movement"}'
+                        )
+                    elif ev.category == "animal":
+                        prompt = (
+                            f"Camera '{ev.camera_id}' at {ev_time_label} (animal check). "
+                            "Full scene image (grayscale = IR night vision). "
+                            f"{resident_truck_rule}{notes_clause}"
+                            "Evaluate the moving subject: "
+                            "1) valid_target: false ONLY if no animal or person is present (empty pavement/glare/leaves). "
+                            "2) If the moving subject is actually an upright human pedestrian with no animal, set category='person' and sub_type='person'. "
+                            "3) Otherwise set category='animal' and sub_type='dog' (if walked on a leash or alongside an owner) or 'cat' (if a small four-legged animal alone without a person or leash). "
+                            "Return JSON with single values (never pipe-separated lists): "
+                            '{"valid_target": true, "face_visible": false, "school_commuter": false, "household_car_unloading": false, '
+                            '"category": "animal", "sub_type": "cat", "plate": "NONE", "carrier": "NONE", '
+                            '"summary": "Short factual description of the animal or person"}'
+                        )
+                    else:
+                        carrier_choices = ["NONE"] + active_rule_names
+                        prompt = (
+                            f"Camera '{ev.camera_id}' at {ev_time_label} (person check). "
+                            "Image 1 is the close-up crop of the detected subject; Image 2 (if present) is the full scene. "
+                            f"{resident_truck_rule}{notes_clause}"
+                            "Evaluate the person: "
+                            "1) valid_target: false ONLY if no person, vehicle, or animal is present (empty pavement/glare/foliage). "
+                            "2) face_visible: true ONLY if eyes and nose are clearly visible in Image 1. "
+                            f"3) carrier: pick ONE string from {carrier_choices}. "
+                            "Use 'AMAZON' when the person wears an Amazon logo or blue delivery vest with bright white-glowing reflective stripes, steps from a commercial delivery van/step-van parked at the street curb in Image 2, or walks directly from the street up the driveway carrying a cardboard shipping box or parcel mailer. "
+                            "Use 'UPS', 'FEDEX', or 'USPS' ONLY for their branded uniform/vest or truck. "
+                            "Use 'FOOD_DELIVERY' ONLY for an insulated thermal food bag or flat pizza boxes (never brown cardboard shipping boxes). "
+                            "Use 'LANDSCAPERS' ONLY for yard crew with mowers/blowers/trimmers. "
+                            "Use 'NONE' for sidewalk pedestrians, dog walkers, students, trash bins, indoor rooms, or residents around parked driveway cars (e.g. laundry baskets/groceries). "
+                            "4) household_car_unloading: true ONLY when loading/unloading items or kids through a visibly OPEN door/trunk of a parked driveway car. "
+                            "5) school_commuter: true ONLY for a student wearing a school backpack on the sidewalk or walking out to the street. "
+                            "Return JSON with single values (never pipe-separated lists): "
+                            '{"valid_target": true, "face_visible": false, "school_commuter": false, "household_car_unloading": false, '
+                            '"category": "person", "sub_type": "person", "plate": "NONE", "carrier": "NONE", '
+                            '"summary": "Short factual description of the person and action"}'
+                        )
 
                     async with httpx.AsyncClient(timeout=75.0) as client:
                         resp = await client.post(
@@ -936,12 +983,18 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                             school_commuter = bool(parsed.get("school_commuter", False))
                             household_car_unloading = bool(parsed.get("household_car_unloading", False))
                             vlm_cat = str(parsed.get("category") or ev.category).strip().lower()
+                            if "|" in vlm_cat:
+                                vlm_cat = ev.category
                             summary = (parsed.get("summary") or "").strip()
-                            if ev.camera_id == "annke_1":
+                            if ev.camera_id == "annke_1" and ev.category != "vehicle":
                                 summary = _scrub_parked_red_truck(summary)
                             carrier = (parsed.get("carrier") or "NONE").strip().upper()
+                            if "|" in carrier or is_indoor_di:
+                                carrier = "NONE"
                             raw_plate = str(parsed.get("plate") or "NONE").strip().upper()
                             vlm_sub = (parsed.get("sub_type") or "").strip().lower()
+                            if "|" in vlm_sub:
+                                vlm_sub = ""
 
                             # VLM Sanity Veto: if no face is visible (back of head, backpack, or waist-down crop),
                             # strip any bogus/inherited biometric ID and restore tripwire BREACH if inside zone.
@@ -1003,7 +1056,8 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                 return {"id": ev.id, "purged": True, "ai_notes": "Purged inanimate VLM false alarm"}
 
                             if vlm_cat in ("person", "vehicle", "animal") and vlm_cat != ev.category and not recognized_face:
-                                ev.category = vlm_cat
+                                if not (ev.category == "person" and vlm_cat == "animal" and float(ev.bbox_h or 0.0) >= 0.30):
+                                    ev.category = vlm_cat
 
                             rule_map = {r["id"]: r for r in rules}
                             effective_cat = "delivery" if (carrier in rule_map and face_role != "whitelist") else ev.category
@@ -1074,19 +1128,37 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                                             pass
                                         await session.commit()
                                         return {"id": ev.id, "purged": True, "ai_notes": "Purged routine school-commute backpack walker"}
-                            if household_car_unloading and (
-                                recent_household_car_arrival or perim_svc_pre.get_household_driveway_grace()[0]
+                            in_parked_car_cabin = (
+                                immediate_household_car_arrival
+                                and (
+                                    (float(ev.bbox_x or 0.0) < 0.56 and float(ev.bbox_y or 0.0) < 0.35 and float(ev.bbox_h or 0.0) < 0.22)
+                                    or any(k in summary.lower() for k in ("inside a vehicle", "in a vehicle", "driver's seat", "seated inside"))
+                                )
+                            )
+                            if in_parked_car_cabin or (
+                                household_car_unloading
+                                and (recent_household_car_arrival or perim_svc_pre.get_household_driveway_grace()[0])
                             ):
                                 carrier = "NONE"
-                            if carrier == "NONE" and face_role != "whitelist" and not household_car_unloading:
+                            if (
+                                carrier not in rule_map
+                                and face_role != "whitelist"
+                                and not household_car_unloading
+                                and not in_parked_car_cabin
+                                and not is_indoor_di
+                            ):
                                 carrier = _infer_carrier_from_summary(summary, active_rule_names, in_tripwire=in_tripwire)
 
                             # Hard deterministic invariants for package/food deliveries on annke_1:
-                            # 1) Dog walkers (leash/dog in summary or concurrent animal track within ±8s) are NEVER carriers.
+                            # 1) Dog walkers (leash/dog in summary or concurrent dog track within ±8s) are NEVER carriers.
                             # 2) Non-service carriers MUST step onto the driveway property (in_tripwire or sibling breach within ±25s).
+                            has_dog_cue = "dog" in summary.lower() or (
+                                "leash" in summary.lower()
+                                and "without" not in summary.lower()
+                                and "no leash" not in summary.lower()
+                            )
                             if carrier in rule_map and ev.camera_id == "annke_1":
-                                sum_l = summary.lower()
-                                if "dog" in sum_l or "leash" in sum_l:
+                                if has_dog_cue:
                                     carrier = "NONE"
                                 elif ev.timestamp:
                                     dog_q = await session.execute(
@@ -1094,6 +1166,7 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                         .where(
                                             DetectionEvent.camera_id == "annke_1",
                                             DetectionEvent.category == "animal",
+                                            DetectionEvent.sub_type != "cat",
                                             DetectionEvent.timestamp >= ev.timestamp - _td(seconds=8),
                                             DetectionEvent.timestamp <= ev.timestamp + _td(seconds=8),
                                         )
@@ -1122,9 +1195,50 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                         carrier = "NONE"
 
                             if carrier == "FOOD_DELIVERY" and not _is_valid_food_delivery(
-                                summary, in_tripwire, recent_household_car_arrival
+                                summary, in_tripwire or bool(locals().get("has_breach_sib")), immediate_household_car_arrival
                             ):
                                 carrier = "NONE"
+
+                            # Same-track forward continuity: if an earlier frame on the exact same continuous Motion_slot
+                            # within [-30s, +5s] was already confirmed as a delivery carrier, keep later glare/close-up frames
+                            # on that track labeled as the same carrier instead of reverting to generic person_BREACH.
+                            inherited_track_carrier = False
+                            if (
+                                carrier not in rule_map
+                                and ev.camera_id == "annke_1"
+                                and ev.category == "person"
+                                and in_tripwire
+                                and face_role not in ("whitelist", "watchlist", "watchlist_auto")
+                                and not household_car_unloading
+                                and not has_dog_cue
+                                and ev.motion_slot
+                                and ev.timestamp
+                            ):
+                                trk_deliv_res = await session.execute(
+                                    select(DetectionEvent.sub_type)
+                                    .where(
+                                        DetectionEvent.camera_id == "annke_1",
+                                        DetectionEvent.id != ev.id,
+                                        DetectionEvent.motion_slot == ev.motion_slot,
+                                        DetectionEvent.category == "delivery",
+                                        DetectionEvent.timestamp >= ev.timestamp - _td(seconds=30),
+                                        DetectionEvent.timestamp <= ev.timestamp + _td(seconds=5),
+                                    )
+                                    .order_by(DetectionEvent.timestamp.desc())
+                                    .limit(1)
+                                )
+                                prev_deliv_sub = trk_deliv_res.scalar_one_or_none()
+                                if prev_deliv_sub:
+                                    cand_car = (
+                                        prev_deliv_sub.replace("📦 DELIVERY:", "")
+                                        .replace("🔇 SERVICE:", "")
+                                        .split("[")[0]
+                                        .strip()
+                                        .upper()
+                                    )
+                                    if cand_car in rule_map:
+                                        carrier = cand_car
+                                        inherited_track_carrier = True
 
                             if carrier in rule_map and face_role != "whitelist":
                                 rule = rule_map[carrier]
@@ -1191,7 +1305,8 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                     plate = str(matched_rv.get("plate") or plate).upper()
                                     owner_up = str(matched_rv.get("owner") or "RESIDENT").upper()
                                     veh_lbl = str(matched_rv.get("vehicle_label") or vlm_sub or "VEHICLE").upper()
-                                    ev.sub_type = f"🏠 {owner_up}'S {veh_lbl} [PLATE: {plate}]"[:120]
+                                    p_tag = f" [PLATE: {plate}]" if plate else ""
+                                    ev.sub_type = f"🏠 {owner_up}'S {veh_lbl}{p_tag}"[:120]
                                     ev.full_label = f"{ev.motion_slot}_{owner_up}_VEHICLE"[:120]
                                     if ev.camera_id == "annke_1":
                                         perim_svc_rv = __import__(
@@ -1202,15 +1317,20 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                         )
                                 else:
                                     plate_str = f" [PLATE: {plate}]" if plate else " [NO PLATE VIEW]"
-                                    desc = vlm_sub.upper() if vlm_sub and vlm_sub != "none" else (ev.sub_type or "VEHICLE").upper()
-                                    ev.sub_type = f"🚗 {desc}{plate_str}"[:120]
+                                    clean_vsub = (
+                                        vlm_sub.upper()
+                                        if vlm_sub and vlm_sub not in ("none", "cat", "dog", "bird", "animal", "person")
+                                        else (ev.sub_type or "VEHICLE").upper()
+                                    )
+                                    ev.sub_type = f"🚗 {clean_vsub}{plate_str}"[:120]
                                     if plate:
                                         ev.full_label = f"{ev.motion_slot}_{plate.replace(' ', '')}"[:120]
 
                             face_prefix = f"🧬 [{recognized_face}] " if recognized_face else ""
                             plate_prefix = f"[PLATE: {plate}] " if plate else ""
+                            trk_prefix = f"📦 [Track-confirmed {carrier}] " if locals().get("inherited_track_carrier") else ""
                             if summary:
-                                ai_notes_out = f"{face_prefix}{plate_prefix}[RTX 3060 Ti // {chosen_vlm}] {summary}"
+                                ai_notes_out = f"{trk_prefix}{face_prefix}{plate_prefix}[RTX 3060 Ti // {chosen_vlm}] {summary}"
                 except Exception as e:
                     print(f"[DEEP INSPECT VLM ERROR] {e}")
 
@@ -1453,9 +1573,10 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                 for sib in sib_deliv_res.scalars().all():
                     if _is_whitelist_family_event(sib.sub_type, sib.full_label) or "WATCHLIST" in (sib.sub_type or "").upper():
                         continue
-                    if not is_silent_srv and "BREACH" not in (sib.full_label or ""):
+                    if not is_silent_srv and "BREACH" not in (sib.full_label or "") and sib.motion_slot != ev.motion_slot:
                         continue
-                    if any(w in (sib.ai_notes or "").lower() for w in ("dog", "leash")):
+                    sib_low = (sib.ai_notes or "").lower()
+                    if "dog" in sib_low or ("leash" in sib_low and "without" not in sib_low and "no leash" not in sib_low):
                         continue
                     for tok in (sib.sub_type or "").replace("(", " ").replace(")", " ").split():
                         if tok.startswith("VISITOR_") and ("(1x)" in (sib.sub_type or "") or "Seen 1x" in (sib.ai_notes or "")):

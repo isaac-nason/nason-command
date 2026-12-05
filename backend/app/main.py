@@ -601,9 +601,11 @@ async def reconcile_resident_vehicle_events() -> int:
                 ev.sub_type = new_sub[:115]
                 ev.full_label = new_full[:150]
                 old_note = (ev.ai_notes or "").replace("🚨 [BREACH] ", "").strip()
-                prefix = f"🏠 [RESIDENT VEHICLE: {owner} // {canon_plate}] "
+                if "cat alone on driveway" in old_note.lower() or "cat on driveway" in old_note.lower():
+                    old_note = ""
+                prefix = f"🏠 [RESIDENT VEHICLE: {owner} // {canon_plate or veh_lbl}] "
                 if not old_note.startswith("🏠 [RESIDENT VEHICLE"):
-                    old_note = prefix + old_note
+                    old_note = (prefix + old_note).strip()
                 ev.ai_notes = old_note
                 ev.attributes = f"{snap_id}|{old_note}"[:250] if snap_id else old_note[:250]
                 updated += 1
@@ -1316,8 +1318,8 @@ async def full_system_reset():
 
 
 @app.post("/api/detections/{event_id}/inspect")
-async def inspect_detection_endpoint(event_id: int):
-    return await deep_inspect_detection(event_id)
+async def inspect_detection_endpoint(event_id: int, silent_push: bool = False):
+    return await deep_inspect_detection(event_id, silent_push=silent_push)
 
 
 @app.post("/api/maintenance/purge-routine-walkers")
@@ -1339,6 +1341,7 @@ from app.services.delivery_rules import (
     get_delivery_rules,
     upsert_delivery_rule,
     delete_delivery_rule,
+    record_delivery_sighting,
     decrement_delivery_sighting,
 )
 
@@ -1593,14 +1596,56 @@ async def api_teach_detection(event_id: int, payload: dict):
             else:
                 final_sub = f"📦 DELIVERY: {clean_carrier}"
                 new_label = f"{slot_prefix}_DELIVERY_{clean_carrier}"
-            ai_note = f"[🎓 LEARNED CORRECTION] Corrected '{wrong_sub}' -> '{clean_carrier}'"
-            lessons = add_ai_lesson(
-                camera_id=ev.camera_id,
-                wrong_sub_type=wrong_sub,
-                correct_category=correct_category,
-                correct_sub_type=clean_carrier,
-                note=note or f"Corrected {wrong_sub} to {clean_carrier}",
-            )
+            if rule and ev.timestamp:
+                dup_deliv = (
+                    await session.execute(
+                        select(DetectionEvent.id)
+                        .where(
+                            DetectionEvent.camera_id == ev.camera_id,
+                            DetectionEvent.id != ev.id,
+                            DetectionEvent.category == "delivery",
+                            DetectionEvent.sub_type.ilike(f"%{clean_carrier}%"),
+                            DetectionEvent.timestamp >= ev.timestamp - timedelta(seconds=60),
+                            DetectionEvent.timestamp <= ev.timestamp + timedelta(seconds=60),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if dup_deliv is None:
+                    record_delivery_sighting(clean_carrier, ev.timestamp.isoformat())
+            if ev.motion_slot and ev.timestamp:
+                sib_rows = (
+                    await session.execute(
+                        select(DetectionEvent).where(
+                            DetectionEvent.camera_id == ev.camera_id,
+                            DetectionEvent.id != ev.id,
+                            DetectionEvent.motion_slot == ev.motion_slot,
+                            DetectionEvent.category == "person",
+                            DetectionEvent.timestamp >= ev.timestamp - timedelta(seconds=30),
+                            DetectionEvent.timestamp <= ev.timestamp + timedelta(seconds=30),
+                        )
+                    )
+                ).scalars().all()
+                for sib in sib_rows:
+                    u_sib = (sib.sub_type or "").upper()
+                    if u_sib.startswith("ID: ") and "VISITOR_" not in u_sib:
+                        continue
+                    sib_snap = (sib.attributes or "").split("|")[0].strip()
+                    sib_note = f"📦 [Encounter-confirmed {clean_carrier}] {(sib.ai_notes or '').replace('🚨 [BREACH] ', '').strip()}".strip()
+                    sib.category = "delivery"
+                    sib.sub_type = final_sub
+                    sib.full_label = f"{sib.motion_slot}_{'SERVICE' if (rule and rule.get('alert_mode') == 'silent') else 'DELIVERY'}_{clean_carrier}"[:160]
+                    sib.ai_notes = sib_note
+                    sib.attributes = f"{sib_snap}|{sib_note}"[:250] if sib_snap else sib_note[:250]
+            ai_note = f"[🎓 LEARNED CORRECTION] Corrected '{wrong_sub}' -> '{clean_carrier}'" + (f" ({note})" if note else "")
+            if note:
+                lessons = add_ai_lesson(
+                    camera_id=ev.camera_id,
+                    wrong_sub_type=wrong_sub,
+                    correct_category=correct_category,
+                    correct_sub_type=clean_carrier,
+                    note=note,
+                )
         elif correct_category == "vehicle" and correct_sub_type.upper().startswith("RESIDENT:"):
             from app.agent.orchestrator import _load_resident_vehicles
 
