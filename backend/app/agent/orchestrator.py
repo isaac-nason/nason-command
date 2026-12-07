@@ -13,7 +13,11 @@ from app.db.session import AsyncSessionLocal
 from app.db.models import DetectionEvent, CameraZone, KnownFace as _KnownFace, CameraSchedule as _CameraSchedule
 from app.services.face_engine import face_engine
 from app.services.push_notifier import get_push_config, send_tactical_push, CAM_NAMES
-from app.services.delivery_rules import get_delivery_rules as _get_delivery_rules, record_delivery_sighting as _record_delivery_sighting
+from app.services.delivery_rules import (
+    get_delivery_rules as _get_delivery_rules,
+    record_delivery_sighting as _record_delivery_sighting,
+    decrement_delivery_sighting as _decrement_delivery_sighting,
+)
 from app.services.ai_lessons import get_ai_lessons as _get_ai_lessons
 
 WORKSTATION_GPU_URL = os.getenv("WORKSTATION_OLLAMA_URL", "http://192.168.1.223:11434")
@@ -143,6 +147,47 @@ def _is_valid_food_delivery(summary: str, in_tripwire: bool, recent_household_ca
     return any(p in low for p in positive_terms)
 
 
+def _extract_explicit_branded_carrier(summary: str, active_rule_names: list[str]) -> str:
+    """
+    Returns an explicitly named branded parcel carrier (AMAZON, UPS, FEDEX, USPS) from actual VLM text,
+    ignoring synthetic '[Encounter-confirmed ...]' / '[Track-confirmed ...]' prefixes.
+    """
+    cleaned = re.sub(
+        r"📦\s*\[(?:Encounter|Track)-confirmed\s+[^\]]+\]\s*",
+        "",
+        summary or "",
+        flags=re.IGNORECASE,
+    )
+    low = cleaned.lower()
+    if not low or any(
+        neg in low
+        for neg in (
+            "not amazon",
+            "no amazon",
+            "not fedex",
+            "not ups",
+            "not usps",
+            "recycling bin",
+            "trash bin",
+            "yard-waste",
+            "sidewalk",
+            "leash",
+            "dog",
+        )
+    ):
+        return ""
+    active = {r.upper() for r in (active_rule_names or [])}
+    if "FEDEX" in active and ("fedex" in low or "fed ex" in low):
+        return "FEDEX"
+    if "UPS" in active and re.search(r"\bups\b", low):
+        return "UPS"
+    if "USPS" in active and any(k in low for k in ("usps", "postal carrier", "mail carrier", "mail truck")):
+        return "USPS"
+    if "AMAZON" in active and "amazon" in low:
+        return "AMAZON"
+    return ""
+
+
 def _infer_carrier_from_summary(summary: str, active_rule_names: list[str], in_tripwire: bool = False) -> str:
     """
     Minimal deterministic safety net when Qwen2.5-VL explicitly names a carrier in 'summary'
@@ -159,20 +204,15 @@ def _infer_carrier_from_summary(summary: str, active_rule_names: list[str], in_t
         return "LANDSCAPERS"
     if not in_tripwire:
         return "NONE"
-    if "AMAZON" in active and (
-        "amazon" in low
-        or (
-            any(v in low for v in ("delivery vest", "reflective vest", "blue vest"))
-            and any(p in low for p in ("package", "parcel", "mailer", "box", "delivery"))
-        )
+    branded = _extract_explicit_branded_carrier(summary, active_rule_names)
+    if branded:
+        return branded
+    if (
+        "AMAZON" in active
+        and any(v in low for v in ("delivery vest", "reflective vest", "blue vest"))
+        and any(p in low for p in ("package", "parcel", "mailer", "box", "delivery"))
     ):
         return "AMAZON"
-    if "UPS" in active and any(k in low for k in ("ups ", "ups driver", "ups vest", "ups uniform", "ups truck")):
-        return "UPS"
-    if "FEDEX" in active and "fedex" in low:
-        return "FEDEX"
-    if "USPS" in active and any(k in low for k in ("usps", "postal carrier", "mail carrier", "mail truck")):
-        return "USPS"
     return "NONE"
 
 
@@ -763,10 +803,26 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
             face_info = None
             face_match_score = 0.0
             had_breach = "BREACH" in (ev.full_label or "")
+            pre_existing_delivery_car = ""
+            if ev.category == "delivery" or (ev.sub_type or "").startswith(("📦 DELIVERY:", "🔇 SERVICE:")):
+                pre_existing_delivery_car = (
+                    (ev.sub_type or "")
+                    .replace("📦 DELIVERY:", "")
+                    .replace("🔇 SERVICE:", "")
+                    .split("[")[0]
+                    .strip()
+                    .upper()
+                )
+                ev.category = "person"
+                ev.sub_type = "person"
 
             cam_zones_res = await session.execute(select(CameraZone).where(CameraZone.camera_id == ev.camera_id))
             cam_zones = cam_zones_res.scalars().all()
-            in_tripwire = had_breach or (ev.category == "person" and _event_touches_tripwire(ev, cam_zones))
+            in_tripwire = had_breach or (
+                ev.category in ("person", "delivery") and _event_touches_tripwire(ev, cam_zones)
+            )
+            if pre_existing_delivery_car:
+                ev.full_label = f"{ev.motion_slot}_person{'_BREACH' if in_tripwire else ''}"
 
             is_indoor_di = ev.camera_id in ("tapo_1", "tapo_2")
             perim_svc_pre = __import__("app.services.perimeter_security", fromlist=["perimeter_service"]).perimeter_service
@@ -826,20 +882,16 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                 for L in lessons[-3:]
             ])
 
-            img_to_send = (
-                full_path
-                if (ev.category == "animal" and os.path.exists(full_path))
-                else (crop_path if os.path.exists(crop_path) else full_path)
-            )
+            img_to_send = crop_path if os.path.exists(crop_path) else full_path
             ai_notes_out = existing_note
             vlm_succeeded = False
 
             if chosen_vlm and img_to_send and os.path.exists(img_to_send):
                 try:
-                    primary_max_dim = 1024 if ev.category == "vehicle" else (960 if ev.category == "animal" else 672)
-                    primary_b64 = _encode_vlm_image_b64(img_to_send, max_dim=primary_max_dim, quality=88 if ev.category == "vehicle" else 84)
+                    primary_max_dim = 1024 if ev.category == "vehicle" else 672
+                    primary_b64 = _encode_vlm_image_b64(img_to_send, max_dim=primary_max_dim, quality=88 if ev.category == "vehicle" else 85)
                     images_b64 = [primary_b64] if primary_b64 else []
-                    if ev.category in ("person", "delivery") and full_path and full_path != img_to_send and os.path.exists(full_path):
+                    if ev.category in ("person", "delivery", "animal") and full_path and full_path != img_to_send and os.path.exists(full_path):
                         ctx_b64 = _encode_vlm_image_b64(full_path, max_dim=896, quality=82)
                         if ctx_b64:
                             images_b64.append(ctx_b64)
@@ -911,16 +963,16 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                     elif ev.category == "animal":
                         prompt = (
                             f"Camera '{ev.camera_id}' at {ev_time_label} (animal check). "
-                            "Full scene image (grayscale = IR night vision). "
+                            "Image 1 is the close-up crop of the detected subject; Image 2 (if present) is the full scene (grayscale = IR night vision). "
                             f"{resident_truck_rule}{notes_clause}"
                             "Evaluate the moving subject: "
                             "1) valid_target: false ONLY if no animal or person is present (empty pavement/glare/leaves). "
-                            "2) If the moving subject is actually an upright human pedestrian with no animal, set category='person' and sub_type='person'. "
-                            "3) Otherwise set category='animal' and sub_type='dog' (if walked on a leash or alongside an owner) or 'cat' (if a small four-legged animal alone without a person or leash). "
+                            "2) If Image 1 is actually an upright human pedestrian with no animal, set category='person' and sub_type='person'. "
+                            "3) Otherwise set category='animal' and sub_type='dog' (if medium/large, wearing a harness/vest/collar, walked on a leash, or near a person in Image 2) or 'cat' (ONLY if a small feline roaming completely alone without any person or leash in Image 2). "
                             "Return JSON with single values (never pipe-separated lists): "
                             '{"valid_target": true, "face_visible": false, "school_commuter": false, "household_car_unloading": false, '
-                            '"category": "animal", "sub_type": "cat", "plate": "NONE", "carrier": "NONE", '
-                            '"summary": "Short factual description of the animal or person"}'
+                            '"category": "animal", "sub_type": "animal", "plate": "NONE", "carrier": "NONE", '
+                            '"summary": "Short factual description of the animal and whether a person or leash is nearby"}'
                         )
                     else:
                         carrier_choices = ["NONE"] + active_rule_names
@@ -1013,10 +1065,18 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                 ev.full_label = f"{ev.motion_slot}_person{'_BREACH' if in_tripwire else ''}"
 
                             # Purge confirmed inanimate VLM false alarms before any alert can fire
-                            # (never purge if summary explicitly describes a human/courier or high-conf tripwire person)
+                            # (strip negated phrases like 'no person detected' first so couch/light ghosts purge cleanly)
                             sum_low_fa = summary.lower()
+                            sum_low_pos = re.sub(
+                                r"\b(?:no|not\s+a|not\s+any|without\s+a|without\s+any|zero|absence\s+of(?:\s+a|\s+any)?|lack\s+of(?:\s+a|\s+any)?)\s+"
+                                r"(?:clear\s+|visible\s+|actual\s+|real\s+)?(?:person|people|human|man|woman|courier|driver|pedestrian|figure|vehicle|animal)s?"
+                                r"(?:\s*(?:,|or|nor)\s*(?:any\s+)?(?:person|people|human|man|woman|courier|driver|pedestrian|figure|vehicle|animal)s?)*\b",
+                                " ",
+                                sum_low_fa,
+                            )
+                            sum_low_pos = re.sub(r"\b(?:nobody|no\s+one)\b", " ", sum_low_pos)
                             has_human_cue = any(
-                                w in sum_low_fa
+                                w in sum_low_pos
                                 for w in (
                                     "person",
                                     "man",
@@ -1135,19 +1195,46 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                     or any(k in summary.lower() for k in ("inside a vehicle", "in a vehicle", "driver's seat", "seated inside"))
                                 )
                             )
+                            has_breach_sib = False
+                            if ev.camera_id == "annke_1" and not in_tripwire and ev.timestamp and not is_indoor_di:
+                                bs_q = await session.execute(
+                                    select(DetectionEvent.id)
+                                    .where(
+                                        DetectionEvent.camera_id == "annke_1",
+                                        DetectionEvent.id != ev.id,
+                                        DetectionEvent.category.in_(("person", "delivery")),
+                                        (DetectionEvent.full_label.like("%BREACH%") | (DetectionEvent.category == "delivery")),
+                                        DetectionEvent.timestamp >= ev.timestamp - _td(seconds=25),
+                                        DetectionEvent.timestamp <= ev.timestamp + _td(seconds=10),
+                                    )
+                                    .limit(1)
+                                )
+                                has_breach_sib = bs_q.scalar_one_or_none() is not None
+
                             if in_parked_car_cabin or (
                                 household_car_unloading
                                 and (recent_household_car_arrival or perim_svc_pre.get_household_driveway_grace()[0])
                             ):
                                 carrier = "NONE"
+                                pre_existing_delivery_car = ""
+
+                            explicit_brand = _extract_explicit_branded_carrier(summary, active_rule_names)
                             if (
-                                carrier not in rule_map
-                                and face_role != "whitelist"
+                                face_role != "whitelist"
                                 and not household_car_unloading
                                 and not in_parked_car_cabin
                                 and not is_indoor_di
                             ):
-                                carrier = _infer_carrier_from_summary(summary, active_rule_names, in_tripwire=in_tripwire)
+                                if (
+                                    explicit_brand in rule_map
+                                    and (in_tripwire or has_breach_sib)
+                                    and (carrier not in rule_map or carrier == "FOOD_DELIVERY")
+                                ):
+                                    carrier = explicit_brand
+                                elif carrier not in rule_map:
+                                    carrier = _infer_carrier_from_summary(
+                                        summary, active_rule_names, in_tripwire=(in_tripwire or has_breach_sib)
+                                    )
 
                             # Hard deterministic invariants for package/food deliveries on annke_1:
                             # 1) Dog walkers (leash/dog in summary or concurrent dog track within ±8s) are NEVER carriers.
@@ -1175,70 +1262,83 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                     if dog_q.scalar_one_or_none() is not None:
                                         carrier = "NONE"
 
-                                if carrier in rule_map and rule_map[carrier].get("kind") != "service" and not in_tripwire:
-                                    has_breach_sib = False
-                                    if ev.timestamp:
-                                        bs_q = await session.execute(
-                                            select(DetectionEvent.id)
-                                            .where(
-                                                DetectionEvent.camera_id == "annke_1",
-                                                DetectionEvent.id != ev.id,
-                                                DetectionEvent.category.in_(("person", "delivery")),
-                                                DetectionEvent.full_label.like("%BREACH%"),
-                                                DetectionEvent.timestamp >= ev.timestamp - _td(seconds=25),
-                                                DetectionEvent.timestamp <= ev.timestamp + _td(seconds=10),
-                                            )
-                                            .limit(1)
-                                        )
-                                        has_breach_sib = bs_q.scalar_one_or_none() is not None
-                                    if not has_breach_sib:
-                                        carrier = "NONE"
+                                if carrier in rule_map and rule_map[carrier].get("kind") != "service" and not (in_tripwire or has_breach_sib):
+                                    carrier = "NONE"
 
                             if carrier == "FOOD_DELIVERY" and not _is_valid_food_delivery(
-                                summary, in_tripwire or bool(locals().get("has_breach_sib")), immediate_household_car_arrival
+                                summary, in_tripwire or has_breach_sib, immediate_household_car_arrival
                             ):
                                 carrier = "NONE"
 
-                            # Same-track forward continuity: if an earlier frame on the exact same continuous Motion_slot
-                            # within [-30s, +5s] was already confirmed as a delivery carrier, keep later glare/close-up frames
-                            # on that track labeled as the same carrier instead of reverting to generic person_BREACH.
+                            # Same-encounter forward continuity & explicit-brand lock:
+                            # 1) Close-up glare frames (carrier == 'NONE') inherit the confirmed carrier from the same Motion_slot.
+                            # 2) A distant/exit generic box guess (no explicit brand in summary) yields to a sibling frame in the
+                            #    same encounter that explicitly read a branded uniform/logo (e.g. 'FedEx uniform').
                             inherited_track_carrier = False
                             if (
-                                carrier not in rule_map
-                                and ev.camera_id == "annke_1"
+                                ev.camera_id == "annke_1"
                                 and ev.category == "person"
-                                and in_tripwire
+                                and (in_tripwire or has_breach_sib)
                                 and face_role not in ("whitelist", "watchlist", "watchlist_auto")
                                 and not household_car_unloading
+                                and not in_parked_car_cabin
                                 and not has_dog_cue
-                                and ev.motion_slot
                                 and ev.timestamp
                             ):
                                 trk_deliv_res = await session.execute(
-                                    select(DetectionEvent.sub_type)
+                                    select(DetectionEvent)
                                     .where(
                                         DetectionEvent.camera_id == "annke_1",
                                         DetectionEvent.id != ev.id,
-                                        DetectionEvent.motion_slot == ev.motion_slot,
                                         DetectionEvent.category == "delivery",
                                         DetectionEvent.timestamp >= ev.timestamp - _td(seconds=30),
                                         DetectionEvent.timestamp <= ev.timestamp + _td(seconds=5),
                                     )
                                     .order_by(DetectionEvent.timestamp.desc())
-                                    .limit(1)
                                 )
-                                prev_deliv_sub = trk_deliv_res.scalar_one_or_none()
-                                if prev_deliv_sub:
-                                    cand_car = (
-                                        prev_deliv_sub.replace("📦 DELIVERY:", "")
-                                        .replace("🔇 SERVICE:", "")
-                                        .split("[")[0]
-                                        .strip()
-                                        .upper()
+                                prev_deliv_sibs = list(trk_deliv_res.scalars().all())
+                                if carrier not in rule_map:
+                                    same_slot_sib = next(
+                                        (s for s in prev_deliv_sibs if ev.motion_slot and s.motion_slot == ev.motion_slot),
+                                        None,
                                     )
-                                    if cand_car in rule_map:
-                                        carrier = cand_car
+                                    chosen_prev_sub = same_slot_sib.sub_type if same_slot_sib else None
+                                    if chosen_prev_sub:
+                                        cand_car = (
+                                            chosen_prev_sub.replace("📦 DELIVERY:", "")
+                                            .replace("🔇 SERVICE:", "")
+                                            .split("[")[0]
+                                            .strip()
+                                            .upper()
+                                        )
+                                        if cand_car in rule_map:
+                                            carrier = cand_car
+                                            inherited_track_carrier = True
+                                    elif pre_existing_delivery_car in rule_map and in_tripwire:
+                                        carrier = pre_existing_delivery_car
                                         inherited_track_carrier = True
+                                elif not explicit_brand:
+                                    for psib in prev_deliv_sibs:
+                                        psib_car = (
+                                            (psib.sub_type or "")
+                                            .replace("📦 DELIVERY:", "")
+                                            .replace("🔇 SERVICE:", "")
+                                            .split("[")[0]
+                                            .strip()
+                                            .upper()
+                                        )
+                                        psib_exp = _extract_explicit_branded_carrier(psib.ai_notes or "", active_rule_names)
+                                        if (
+                                            psib_car in rule_map
+                                            and psib_car != carrier
+                                            and (
+                                                psib_exp == psib_car
+                                                or (carrier == "FOOD_DELIVERY" and psib_car in ("AMAZON", "FEDEX", "UPS", "USPS"))
+                                            )
+                                        ):
+                                            carrier = psib_car
+                                            inherited_track_carrier = True
+                                            break
 
                             if carrier in rule_map and face_role != "whitelist":
                                 rule = rule_map[carrier]
@@ -1285,12 +1385,40 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                     ev.sub_type = f"📦 DELIVERY: {carrier}{plate_str}"
                                     ev.full_label = f"{ev.motion_slot}_DELIVERY_{carrier}"
                             elif ev.category == "animal":
-                                if "cat" in vlm_sub or "cat" in summary.lower() or "feline" in summary.lower():
-                                    ev.sub_type = "cat"
-                                    ev.full_label = f"{ev.motion_slot}_cat"
-                                elif "dog" in vlm_sub or "dog" in summary.lower() or "leash" in summary.lower():
+                                has_concurrent_person = False
+                                if ev.camera_id == "annke_1" and ev.timestamp:
+                                    cp_q = await session.execute(
+                                        select(DetectionEvent.id)
+                                        .where(
+                                            DetectionEvent.camera_id == "annke_1",
+                                            DetectionEvent.id != ev.id,
+                                            DetectionEvent.category == "person",
+                                            DetectionEvent.timestamp >= ev.timestamp - _td(seconds=6),
+                                            DetectionEvent.timestamp <= ev.timestamp + _td(seconds=6),
+                                        )
+                                        .limit(1)
+                                    )
+                                    has_concurrent_person = cp_q.scalar_one_or_none() is not None
+                                sum_low_an = summary.lower()
+                                has_dog_text = (
+                                    "dog" in vlm_sub
+                                    or "dog" in sum_low_an
+                                    or "canine" in sum_low_an
+                                    or (
+                                        "leash" in sum_low_an
+                                        and "without" not in sum_low_an
+                                        and "no leash" not in sum_low_an
+                                    )
+                                )
+                                if has_dog_text or (has_concurrent_person and "bird" not in vlm_sub):
                                     ev.sub_type = "dog"
                                     ev.full_label = f"{ev.motion_slot}_dog"
+                                    if has_concurrent_person and not has_dog_text and summary:
+                                        summary = re.sub(r"\bcat\b", "dog", summary, flags=re.IGNORECASE)
+                                        summary = f"{summary.rstrip('.')} (walked alongside pedestrian)."
+                                elif "cat" in vlm_sub or "cat" in sum_low_an or "feline" in sum_low_an:
+                                    ev.sub_type = "cat"
+                                    ev.full_label = f"{ev.motion_slot}_cat"
                                 elif vlm_sub and vlm_sub not in ("none", "animal", "unknown"):
                                     ev.sub_type = vlm_sub[:32]
                                     ev.full_label = f"{ev.motion_slot}_{vlm_sub.replace(' ', '_')[:24]}"
@@ -1333,6 +1461,17 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                                 ai_notes_out = f"{trk_prefix}{face_prefix}{plate_prefix}[RTX 3060 Ti // {chosen_vlm}] {summary}"
                 except Exception as e:
                     print(f"[DEEP INSPECT VLM ERROR] {e}")
+
+            rule_map_fb = {r["id"]: r for r in rules}
+            if not vlm_succeeded and pre_existing_delivery_car in rule_map_fb and face_role != "whitelist":
+                fb_rule = rule_map_fb[pre_existing_delivery_car]
+                ev.category = "delivery"
+                if fb_rule.get("alert_mode") == "silent":
+                    ev.sub_type = f"🔇 SERVICE: {pre_existing_delivery_car}"
+                    ev.full_label = f"{ev.motion_slot}_SERVICE_{pre_existing_delivery_car}"
+                else:
+                    ev.sub_type = f"📦 DELIVERY: {pre_existing_delivery_car}"
+                    ev.full_label = f"{ev.motion_slot}_DELIVERY_{pre_existing_delivery_car}"
 
             upper_sub = (ev.sub_type or "").upper()
             upper_lbl = (ev.full_label or "").upper()
@@ -1546,8 +1685,8 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                     sib.ai_notes = sib_note
                     sib.attributes = f"{sib_snap}|{sib_note}"[:250] if sib_snap else sib_note[:250]
 
-            # Reconcile earlier driveway 'person' (_BREACH) frames from the same courier visit ([-45s, +5s])
-            # when a delivery/service logo or vest is confirmed as the courier approaches or walks back from the porch.
+            # Reconcile earlier driveway 'person' (_BREACH) or lower-resolution Frame-1 curb carrier guesses
+            # from the same courier visit ([-45s, +5s]) when a closer frame confirms the branded logo or uniform.
             if ev.category == "delivery" and ev.timestamp and (
                 (ev.sub_type or "").startswith("📦 DELIVERY:") or (ev.sub_type or "").startswith("🔇 SERVICE:")
             ):
@@ -1560,35 +1699,87 @@ async def deep_inspect_detection(event_id: int, silent_push: bool = False) -> di
                     .strip()
                     .upper()
                 )
+                ev_explicit_car = _extract_explicit_branded_carrier(ai_notes_out or "", active_rule_names)
                 sib_deliv_res = await session.execute(
                     select(DetectionEvent).where(
                         DetectionEvent.camera_id == ev.camera_id,
                         DetectionEvent.id != ev.id,
-                        DetectionEvent.category == "person",
+                        DetectionEvent.category.in_(("person", "delivery")),
                         DetectionEvent.timestamp >= ev.timestamp - _td(seconds=45),
                         DetectionEvent.timestamp <= ev.timestamp + _td(seconds=5),
                     )
                 )
                 orphan_visitors: set[str] = set()
+                overridden_old_carriers: set[str] = set()
                 for sib in sib_deliv_res.scalars().all():
                     if _is_whitelist_family_event(sib.sub_type, sib.full_label) or "WATCHLIST" in (sib.sub_type or "").upper():
-                        continue
-                    if not is_silent_srv and "BREACH" not in (sib.full_label or "") and sib.motion_slot != ev.motion_slot:
                         continue
                     sib_low = (sib.ai_notes or "").lower()
                     if "dog" in sib_low or ("leash" in sib_low and "without" not in sib_low and "no leash" not in sib_low):
                         continue
+                    if sib.category == "delivery":
+                        if locals().get("inherited_track_carrier"):
+                            continue
+                        sib_car = (
+                            (sib.sub_type or "")
+                            .replace("📦 DELIVERY:", "")
+                            .replace("🔇 SERVICE:", "")
+                            .split("[")[0]
+                            .strip()
+                            .upper()
+                        )
+                        if not sib_car or sib_car == clean_car:
+                            continue
+                        sib_explicit_car = _extract_explicit_branded_carrier(sib.ai_notes or "", active_rule_names)
+                        should_override = (
+                            (sib_car == "FOOD_DELIVERY" and clean_car in ("AMAZON", "FEDEX", "UPS", "USPS"))
+                            or (ev_explicit_car == clean_car and sib_explicit_car != sib_car)
+                            or (
+                                float(ev.bbox_h or 0.0) >= float(sib.bbox_h or 0.0) + 0.05
+                                and not (sib_explicit_car == sib_car and ev_explicit_car != clean_car)
+                            )
+                        )
+                        if not should_override:
+                            continue
+                        overridden_old_carriers.add(sib_car)
+                    else:
+                        if not is_silent_srv and "BREACH" not in (sib.full_label or "") and sib.motion_slot != ev.motion_slot:
+                            continue
+
                     for tok in (sib.sub_type or "").replace("(", " ").replace(")", " ").split():
                         if tok.startswith("VISITOR_") and ("(1x)" in (sib.sub_type or "") or "Seen 1x" in (sib.ai_notes or "")):
                             orphan_visitors.add(tok)
                     sib_snap = (sib.attributes or "").split("|")[0].strip()
-                    sib_prev = re.sub(r"^🧬\s*\[VISITOR_\d+[^\]]*\]\s*", "", (sib.ai_notes or "")).replace("🚨 [BREACH] ", "").strip()
+                    sib_prev = re.sub(
+                        r"^📦\s*\[(?:Encounter|Track)-confirmed\s+[^\]]+\]\s*",
+                        "",
+                        (sib.ai_notes or ""),
+                        flags=re.IGNORECASE,
+                    )
+                    sib_prev = re.sub(r"^🧬\s*\[VISITOR_\d+[^\]]*\]\s*", "", sib_prev).replace("🚨 [BREACH] ", "").strip()
                     sib_note = f"📦 [Encounter-confirmed {clean_car}] {sib_prev}".strip()
                     sib.category = "delivery"
                     sib.sub_type = f"🔇 SERVICE: {clean_car}" if is_silent_srv else f"📦 DELIVERY: {clean_car}"
                     sib.full_label = f"{sib.motion_slot}_{'SERVICE' if is_silent_srv else 'DELIVERY'}_{clean_car}"
                     sib.ai_notes = sib_note
                     sib.attributes = f"{sib_snap}|{sib_note}"[:250] if sib_snap else sib_note[:250]
+
+                if overridden_old_carriers:
+                    await session.flush()
+                    for old_car in overridden_old_carriers:
+                        rem_q = await session.execute(
+                            select(DetectionEvent.id)
+                            .where(
+                                DetectionEvent.camera_id == ev.camera_id,
+                                DetectionEvent.category == "delivery",
+                                DetectionEvent.sub_type.ilike(f"%{old_car}%"),
+                                DetectionEvent.timestamp >= ev.timestamp - _td(seconds=60),
+                                DetectionEvent.timestamp <= ev.timestamp + _td(seconds=60),
+                            )
+                            .limit(1)
+                        )
+                        if rem_q.scalar_one_or_none() is None:
+                            _decrement_delivery_sighting(old_car)
 
                 for vtok in orphan_visitors:
                     vf_res = await session.execute(
@@ -1655,6 +1846,126 @@ async def reconcile_offline_edge_detections(max_batch: int = 8) -> int:
     if len(_RECONCILE_ATTEMPTED_IDS) > 500:
         _RECONCILE_ATTEMPTED_IDS.clear()
     return upgraded
+
+
+def _is_protected_from_compaction(ev: DetectionEvent) -> bool:
+    notes = ev.ai_notes or ""
+    sub_up = (ev.sub_type or "").upper()
+    lbl_up = (ev.full_label or "").upper()
+    if any(tag in notes for tag in ("🧬 [ENROLLED", "🏷️ [LABELED", "[🎓", "⚠️ WATCHLIST")):
+        return True
+    if "WATCHLIST" in sub_up or "WATCHLIST" in lbl_up or "_BREACH" in lbl_up:
+        return True
+    return False
+
+
+def _burst_bucket_key(ev: DetectionEvent, away_active: bool) -> str | None:
+    if _is_protected_from_compaction(ev) or not ev.timestamp:
+        return None
+    sub = (ev.sub_type or "").strip()
+    if ev.camera_id == "annke_1" and ev.category == "person" and sub == "🏠 HOUSEHOLD ACTIVITY":
+        return "annke_1|household_activity"
+    if ev.category == "vehicle" and sub.startswith("🏠 "):
+        return f"{ev.camera_id}|veh|{sub}"
+    if ev.category == "delivery" and (sub.startswith("📦 DELIVERY:") or sub.startswith("🔇 SERVICE:")):
+        return f"{ev.camera_id}|deliv|{sub}"
+    if (not away_active) and ev.camera_id in ("tapo_1", "tapo_2") and ev.category == "person" and sub == "person":
+        return f"{ev.camera_id}|indoor_routine"
+    return None
+
+
+def _score_burst_candidate(ev: DetectionEvent, active_rule_names: list[str]) -> tuple:
+    notes = ev.ai_notes or ""
+    has_vlm = 1 if "[RTX 3060 Ti" in notes else 0
+    snap_id = (ev.attributes or "").split("|")[0].strip()
+    conf = float(ev.confidence or 0.0)
+    bh = float(ev.bbox_h or 0.0)
+    if ev.category == "vehicle":
+        has_plate_crop = 1 if (snap_id and os.path.exists(f"{SNAPSHOT_DIR}/plate_{snap_id}")) else 0
+        has_plate_tag = 1 if "[PLATE:" in (ev.sub_type or "") else 0
+        return (has_vlm, has_plate_tag, has_plate_crop, round(conf, 4), int(ev.id or 0))
+    if ev.category == "delivery":
+        has_explicit_brand = 1 if _extract_explicit_branded_carrier(notes, active_rule_names) else 0
+        return (has_vlm, has_explicit_brand, round(bh * conf, 4), round(conf, 4), int(ev.id or 0))
+    return (has_vlm, round(bh * conf, 4), round(conf, 4), int(ev.id or 0))
+
+
+async def compact_settled_bursts(gap_seconds: float = 45.0, min_age_seconds: float = 90.0) -> int:
+    """
+    Compacts settled (>90s old) repetitive bursts of identical 🏠 HOUSEHOLD ACTIVITY,
+    🏠 Resident Vehicle arrivals/departures, 📦 DELIVERY / 🔇 SERVICE visits, and quiet
+    HOME-mode indoor motion cards down to the single highest-quality card per 45s cluster,
+    deleting redundant Postgres rows and JPG/MP4 files automatically.
+    """
+    now_utc = _dt.now(_tz.utc)
+    cutoff_settled = now_utc - _td(seconds=min_age_seconds)
+    cutoff_old = now_utc - _td(hours=12)
+
+    push_cfg = await get_push_config()
+    away_active = bool(getattr(push_cfg, "away_mode", False)) and (
+        time.time() >= float(getattr(push_cfg, "away_armed_at", 0.0) or 0.0)
+    )
+    active_rule_names = [r["id"] for r in _get_delivery_rules()]
+
+    async with AsyncSessionLocal() as session:
+        res = await session.execute(
+            select(DetectionEvent)
+            .where(
+                DetectionEvent.timestamp >= cutoff_old,
+                DetectionEvent.timestamp <= cutoff_settled,
+            )
+            .order_by(DetectionEvent.camera_id.asc(), DetectionEvent.timestamp.asc())
+        )
+        rows = list(res.scalars().all())
+        if len(rows) < 2:
+            return 0
+
+        buckets: dict[str, list[DetectionEvent]] = {}
+        for ev in rows:
+            bkey = _burst_bucket_key(ev, away_active=away_active)
+            if bkey:
+                buckets.setdefault(bkey, []).append(ev)
+
+        to_delete: list[DetectionEvent] = []
+        for _, ev_list in buckets.items():
+            if len(ev_list) < 2:
+                continue
+            cluster: list[DetectionEvent] = [ev_list[0]]
+            for item in ev_list[1:]:
+                if (item.timestamp - cluster[-1].timestamp).total_seconds() <= gap_seconds:
+                    cluster.append(item)
+                else:
+                    if len(cluster) >= 2:
+                        keeper = max(cluster, key=lambda c: _score_burst_candidate(c, active_rule_names))
+                        to_delete.extend(c for c in cluster if c.id != keeper.id)
+                    cluster = [item]
+            if len(cluster) >= 2:
+                keeper = max(cluster, key=lambda c: _score_burst_candidate(c, active_rule_names))
+                to_delete.extend(c for c in cluster if c.id != keeper.id)
+
+        if not to_delete:
+            return 0
+
+        del_ids = [int(d.id) for d in to_delete]
+        snap_ids = [(d.attributes or "").split("|")[0].strip() for d in to_delete]
+        await session.execute(delete(DetectionEvent).where(DetectionEvent.id.in_(del_ids)))
+        await session.commit()
+
+    for sid in snap_ids:
+        if not sid:
+            continue
+        for fp in (
+            f"{SNAPSHOT_DIR}/crop_{sid}",
+            f"{SNAPSHOT_DIR}/full_{sid}",
+            f"{SNAPSHOT_DIR}/plate_{sid}",
+            f"{SNAPSHOT_DIR}/clip_{sid}.mp4",
+        ):
+            if os.path.exists(fp):
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+    return len(del_ids)
 
 
 async def process_command_prompt(prompt: str) -> dict:
